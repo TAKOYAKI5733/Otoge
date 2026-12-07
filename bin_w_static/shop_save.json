@@ -1,0 +1,20 @@
+{
+  "equipped": {
+    "lane": "lane_grid"
+  },
+  "owned": [
+    "lane_grid",
+    "tap/Mouse.wav",
+    "tap/snare.wav"
+  ],
+  "ownedSongs": [
+    "Tera_io/+ERABY+E CONNEC+10N.json",
+    "Tera_io/1nput This 2 Y0ur Spine.json",
+    "Tera_io/BAD ACCESS (FROM A MOE MAID).json",
+    "Tera_io/Body F10ating in the Zero Gravity Space.json",
+    "Tera_io/Compute It With Some Devilish Alcoholic Steampunk Engines.json",
+    "Tera_io/Flamewall.json",
+    "Tera_io/Tera I／O.json"
+  ],
+  "unlockedGenres": []
+}

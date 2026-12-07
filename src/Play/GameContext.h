@@ -19,6 +19,7 @@ struct CubeHud{
 };
 class LaneTilt;
 class PlayBackground;
+class CyberTerrain; // Play/CyberTerrain.h
 class ScrollMap;   // Play/BSpeedEvent.h
 struct FalseNote;  // Play/FalseNotes.h
 
@@ -114,6 +115,10 @@ struct GameContext{
 
     bool isAutoplay = false;                 // オートプレイ中か（ノーツを取っても Cube を出さない）
     const ScrollMap* scrollMap = nullptr;   // B_SpeedEvent のスクロール位置（Play/BSpeedEvent.h）。nullptr = 使わない（S(t) = t）
+                                            //   全部のレーンに効く B_SpeedEvent だけで作ったもの（小節線など、レーンに属さないもの用）
+    // レーンごとの速さ（Play/LaneSpeed.h）。nullptr なら上の scrollMap と、renderGamePlayScreen に渡す速さを全部のレーンで使う
+    const ScrollMap* laneScrollMaps = nullptr;   // [6]：そのレーンに効く B_SpeedEvent で作ったスクロール位置
+    const double*    laneNoteSpeeds = nullptr;   // [6]：そのレーンの今の速さ（A_SpeedEvent）
     const std::vector<FalseNote>* falseNotes = nullptr;   // false ノーツ（見た目だけ。Play/FalseNotes.h）。nullptr = なし
 
     // 始まりの演出（PlayScene.cpp が時間で決める。1 = 終わっていて、いつも通り）
@@ -124,6 +129,32 @@ struct GameContext{
     // 最後に「叩いた瞬間で測った」判定（noteJudge.h の recordTiming が写す）。nullptr なら使わない
     //   ドラッグ・ロングの PERFECT など、測らない判定が出ても ±ms の表示をこの値のまま残すため
     JudgeEffect* lastTimedJudge = nullptr;
+
+    // 装備しているノーツスキン（SHOP。ShopData.h の shopEquippedSkin()）。空 = いつもの見た目（Play/NoteSkin.h）
+    std::string noteSkin;
+
+    // S-ALL PERFECT 中か（今まで全部 S-PERFECT）。PlayScene.cpp が持っている値を指す。nullptr = 数えない
+    //   S-PERFECT ではない PERFECT・GOOD・FAIR・MISS で false になる（noteJudge.h の loseSAP）
+    bool* isSAP = nullptr;
+
+    // 小節線の時刻（譜面の時刻。小さい順。Play/MeasureLines.h）。nullptr = 小節線を描かない
+    const std::vector<int32_t>* measureLines = nullptr;
+
+    // 背景を流れる点と線の地形（Play/CyberTerrain.h）。レーンの角度に沿って流れる。nullptr = 出さない
+    CyberTerrain* terrain = nullptr;
+    // 曲の終わりの演出（Play/OutroStage.h）で地形だけ別に動かすとき。負の値 = レーンと同じ
+    double terrainTiltDeg = -1.0;   // 地形を倒す角度
+    double terrainPivotY  = -1.0;   // 地形の地平線の基準（ふだんは判定ラインの y）
+    double terrainLift    = 0.0;    // 視点を面から浮かせる高さ（CyberTerrain の camLift）
+    double terrainLaneHide = 1.0;   // レーンと重なる所の地形を消す強さ（1 = 消す。レーンが消えていくとき 0 へ）
+    double stageCubeD     = -1.0;   // 地形の世界の Cube までの距離（Play/OutroStage.h）。負の値 = いつもの遠さ（CUBE_FAR_D）
+    bool   hideLanes      = false;  // レーン（とその上に描く物）を描かない（曲の終わりの演出で、レーンが消えきったあと）
+    bool   hideHud        = false;  // スコア・コンボ・判定の文字・左上の Cube の数を描かない（曲の終わりの演出中）
+
+    // 位置が決まっているノーツ音（ドラッグ・ロングの終点・つながったロングの始点・オートプレイ）を、曲の音に合わせるための値（noteJudge.h）
+    //   プレイヤーの「音声オフセット」(ms)。判定の時計（musicTimeExact）にこれを足すと、曲の音と同じ時計になる
+    //   0 なら今まで通り（判定の時刻に鳴る）
+    double soundAlignMs = 0.0;
 };
 
 // レーンの左右の傾きで、上下に余分に描く量(px)

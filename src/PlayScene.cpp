@@ -1,4 +1,5 @@
 /*g++ -std=c++20 main.cpp PlayScene.cpp -o otoge -lSDL2 -lSDL2_ttf -lSDL2_mixerでコンパイル可*/
+#include "Records.h"   // 自分の記録（ハイスコア・クリア状況）
 #include "GameCommon.h"
 #include "Play/PauseMenu.h"
 #include "Play/PlaySceneManager.h"
@@ -9,12 +10,18 @@
 #include "Play/RankGaugePanel.h"    // 右上の RANK ウィンドウ（今の評価とスコアのバー）
 #include "Play/LaneTilt.h"          // レーンを奥に倒して描く（設定の「レーンの傾き」）
 #include "Play/PreciseInput.h"      // キーを押した瞬間の時刻を、別スレッドで約 1ms ごとに記録する
+#include "Play/CyberTerrain.h"      // 背景を流れる点と線の地形（レーンの角度に沿って流れる）
+#include "Play/OutroStage.h"        // 曲の終わりの演出（レーンを 90 度に倒して Cube へ近づく）とリザルト画面へ渡す値
 #include "Play/PlayBackground.h"    // 背景：藍色を含んだ灰色 ＋ 真ん中にぼかしたジャケット
 #include "Play/CubeWallet.h"        // ゲーム内の通貨「Cube」の保存と読み込み
 #include "Play/GlitchLayer.h"       // ポーズメニューをグリッチで出す
 #include "Play/PlayInfoHud.h"       // 左下の難易度・右下の曲名（ホログラム）
 #include "Play/BSpeedEvent.h"       // B_SpeedEvent（速度で動かすノーツの速さ）
+#include "Play/LaneSpeed.h"         // レーンごとの A_SpeedEvent・B_SpeedEvent
 #include "Play/FalseNotes.h"        // false ノーツ（見た目だけのノーツ）
+#include "ShopData.h"               // 装備しているノーツスキン（shopEquippedSkin）
+#include "Play/ClearFx.h"            // フルコンボ・ALL PERFECT・S-ALL PERFECT の終わりの演出
+#include "Play/MeasureLines.h"       // 小節線の時刻
 
 //グローバル変数
 double bpm = 120;
@@ -63,7 +70,7 @@ GameScene playGame(SDL_Window* window, SDL_Renderer* renderer, const std::string
     std::string bgmName;
     std::vector<A_SpeedEvent> speedEvents;      // A_SpeedEvent：座標の式の速さ（前の SpeedEvent）
     std::vector<B_SpeedEvent> bSpeedEvents;     // B_SpeedEvent：速度の式の倍率（Play/BSpeedEvent.h）
-    ScrollMap scrollMap;                        // B_SpeedEvent から作るスクロール位置 S(t)
+    std::array<ScrollMap, LANE_SPEED_SLOTS> scrollMaps;   // B_SpeedEvent から作るスクロール位置 S(t)：レーン 0〜5 ＋ 全体（6）
     std::vector<FalseNote> falseNotes;          // false ノーツ（見た目だけ・判定なし。Play/FalseNotes.h）
 
     double noteSpeed = 1.8;
@@ -95,6 +102,7 @@ GameScene playGame(SDL_Window* window, SDL_Renderer* renderer, const std::string
     int comboCount = 0;
     bool isAP = true;
     bool isFC = true;
+    bool isSAP = true;   // S-ALL PERFECT 中か（今まで全部 S-PERFECT。noteJudge.h の loseSAP で false になる）
 
     ScoreTracker scoreTracker;
     int lastScore = -1;
@@ -113,7 +121,6 @@ GameScene playGame(SDL_Window* window, SDL_Renderer* renderer, const std::string
     // B_SpeedEvent（無い譜面では空のまま → スクロール位置は時刻そのまま＝今まで通りの動き）
     loadBSpeedEvents(selectedScorePath, selectedDifficulty, bSpeedEvents);
     //   B_SpeedEvent の値は A_SpeedEvent と同じ単位：今のノーツ速度（プレイヤーの速度設定を掛ける前の値）を「ふつう」にする
-    scrollMap.build(bSpeedEvents, noteSpeed);
     // false ノーツ（無い譜面では空のまま）
     loadFalseNotes(selectedScorePath, selectedDifficulty, falseNotes);
 
@@ -131,6 +138,14 @@ GameScene playGame(SDL_Window* window, SDL_Renderer* renderer, const std::string
         }
         // 開始位置より前のノーツは消す（コンボ・スコアの満点もこの後で数え直される）
         std::erase_if(notes, [&](const Note& n){ return n.targetTime < testStartMs; });
+    }
+
+    // 小節線：最後のノーツ（ロングは終点）の少し先まで（Play/MeasureLines.h）
+    std::vector<int32_t> measureLines;
+    {
+        int32_t lastMs = 0;
+        for(const auto& n : notes) lastMs = std::max<int32_t>(lastMs, n.targetTime + (n.type == NoteType::Long ? n.durationMs : 0));
+        measureLines = loadMeasureLines(selectedScorePath, selectedDifficulty, lastMs + 8000);
     }
 
     int theoreticaMaxCombo = 0;
@@ -169,7 +184,11 @@ GameScene playGame(SDL_Window* window, SDL_Renderer* renderer, const std::string
         f.longPx *= speedRate;                 // ロングの形の長さも、ふつうのロングと同じだけ伸ばす
     }
 
+    // A と B を合わせた速さの流れを、レーンごとに作る（ノーツ速度の設定を掛けたあとの値で。Play/LaneSpeed.h）
+    buildLaneSpeedMaps(speedEvents, bSpeedEvents, noteSpeed, speedRate, scrollMaps);
     double currentNoteSpeed = noteSpeed;
+    std::array<double, LANE_SPEED_SLOTS> laneSpeeds;   // A_SpeedEvent のレーンごとの今の速さ（0〜5）と全体（6）
+    laneSpeeds.fill(noteSpeed);
 
     // ===== レーンの傾き（設定の「レーンの傾き」）=====
     //   描くときに台形に変形するだけなので、ノーツの時刻・判定はそのまま。
@@ -467,6 +486,7 @@ GameScene playGame(SDL_Window* window, SDL_Renderer* renderer, const std::string
     // ===== 背景（ジャケットのぼかし） =====
     PlayBackground playBackground;
     playBackground.load(renderer, selectedScorePath);
+    CyberTerrain cyberTerrain;            // 背景を流れる点と線の地形（レーンの角度に沿って、いつも同じ速さで流れる）
 
 
     // ===== 曲の終わりの演出 =====
@@ -476,6 +496,18 @@ GameScene playGame(SDL_Window* window, SDL_Renderer* renderer, const std::string
     constexpr double LANE_OUTRO_MS = 500.0;
     constexpr double OUTRO_HOLD_MS = 250.0;
     double outroStartMs = -1.0;   // 終わりの演出を始めた時刻（globalMs）。-1 = まだ
+    //   チュートリアル以外：レーンをグリッチで消す代わりに、レーンと地形を 90 度まで倒して、地平線の上の Cube へ近づいてから
+    //   リザルトへ（Play/OutroStage.h）。フルコンボなどの演出（ClearFx）があるときは、それが終わってから倒し始める
+    const bool stageOutro = (tutorial == nullptr);
+    double outroTiltStartMs = -1.0;   // 倒し始めた時刻（globalMs）。-1 = まだ
+    SDL_Texture* hudOutLayer = nullptr;   // 右のウィンドウ・左下右下の文字をグリッチで消すための透明な絵
+    //   フルコンボ・ALL PERFECT・S-ALL PERFECT のとき：最後のノーツの判定が決まった瞬間に ClearFx の演出を始め、
+    //   曲が終わってレーンを消し終わり、さらに演出も終わってからリザルトへ
+    //   チュートリアルでは出さない。オートプレイでも出さないが、ChartCreate のテストプレイ（途中から・オートプレイも）では出す
+    //   （エディタから演出を確かめられるように）
+    ClearFx clearFx;
+    bool   clearChecked = false;   // 最後のノーツの判定が決まったか（演出を出すかどうか、もう決めたか）
+    double clearStartMs = 0.0;     // 演出を始めた時刻（globalMs）
 
     // ===== 曲の進み具合のバー（画面の上の端） =====
     //   曲の長さに対して、今どこまで進んだかの割合だけ、左から右へ伸びる
@@ -533,6 +565,8 @@ GameScene playGame(SDL_Window* window, SDL_Renderer* renderer, const std::string
     SDL_Texture* blurTex     = nullptr;
     SDL_Texture* blurMaskTex = nullptr;
     // 透明度だけを置きかえる混ぜ方：色はそのまま（dst × 1）、透明度は描くもの（src × 1）
+    // 装備しているノーツスキン（SHOP。Play/NoteSkin.h）。曲の間は変わらないので、始めに 1 回だけ読む
+    const std::string noteSkin = shopEquippedSkin();
     const SDL_BlendMode BLEND_REPLACE_ALPHA = SDL_ComposeCustomBlendMode(
         SDL_BLENDFACTOR_ZERO, SDL_BLENDFACTOR_ONE, SDL_BLENDOPERATION_ADD,
         SDL_BLENDFACTOR_ONE,  SDL_BLENDFACTOR_ZERO, SDL_BLENDOPERATION_ADD);
@@ -663,7 +697,10 @@ GameScene playGame(SDL_Window* window, SDL_Renderer* renderer, const std::string
         int32_t musicTime = static_cast<int32_t>(std::floor(musicTimeExact));       // 判定用は従来通り整数ms
 
         // タイムベース・スピードイベント処理システム
-        updateNoteSpeed(musicTime, noteSpeed, currentNoteSpeed, speedEvents);
+        //   レーンごとに速さを決める（全体 = 全部のレーンに効くイベントだけ。小節線などはこの速さ）
+        //   A と B を合わせた流れから、今の座標の倍率を取り出す（ノーツの位置の計算と同じ、表示用の時刻で）
+        laneSpeedsAt(scrollMaps, musicTimeExact + playerSettings.visualOffsetMs, laneSpeeds);
+        currentNoteSpeed = laneSpeeds[6];
 
         while(SDL_PollEvent(&e) != 0){
             if(e.type == SDL_QUIT){
@@ -816,20 +853,52 @@ GameScene playGame(SDL_Window* window, SDL_Renderer* renderer, const std::string
             .preciseHeld = preciseHeld,
             .releaseTimes = releaseTimes,
             .isAutoplay = isAutoplay,
-            .scrollMap = scrollMap.empty() ? nullptr : &scrollMap,
+            .scrollMap = scrollMaps[6].empty() ? nullptr : &scrollMaps[6],
             .falseNotes = falseNotes.empty() ? nullptr : &falseNotes
             };
         ctx.lastTimedJudge = &lastTimedJudge;
+        ctx.noteSkin = noteSkin;
+        ctx.isSAP = &isSAP;
+        ctx.measureLines = measureLines.empty() ? nullptr : &measureLines;
+        ctx.laneScrollMaps = scrollMaps.data();   // レーンごとのスクロール位置・速さ（Play/LaneSpeed.h）
+        ctx.laneNoteSpeeds = laneSpeeds.data();
+        ctx.terrain = &cyberTerrain;
+        ctx.soundAlignMs = playerSettings.offsetMs;   // ドラッグ・ロングの終点などのノーツ音を、曲の音に合わせる（noteJudge.h）
         {
             const double introMs = globalMs - sceneStartMs;
             ctx.laneFrameIntro = std::clamp(introMs / LANE_FRAME_MS, 0.0, 1.0);
             ctx.laneIntro      = laneLayerTex ? std::clamp((introMs - LANE_GLITCH_START) / LANE_GLITCH_MS, 0.0, 1.0) : 1.0;
             // 終わりの演出の途中：レーンをグリッチで消していく（laneIntro を 1 → 0 に戻す。外枠の線は出さない）
-            if(outroStartMs >= 0.0){
+            //   （チュートリアルのときだけ。それ以外は下の「倒す・近づく」）
+            if(outroStartMs >= 0.0 && !stageOutro){
                 const double outP = std::clamp((globalMs - outroStartMs) / LANE_OUTRO_MS, 0.0, 1.0);
                 ctx.laneIntro      = laneLayerTex ? 1.0 - outP : 1.0;
                 ctx.laneFrameIntro = 0.0;
                 ctx.laneOutro      = true;
+            }
+            // 倒す・近づく（Play/OutroStage.h）
+            //   消す：まずレーンを、今の傾きのまま LANE_OUT_MS かけてグリッチで消す（消しきったら、もう描かない）
+            //   倒す：レーンが消えてから、地形を今の傾きから 90 度へ倒す。視点を少しずつ浮かせる
+            //   近づく：地平線を HORIZON_Y まで上げながら、地形を一時的に速く流す（Cube の大きさは下の Cube を描く所）
+            if(outroTiltStartMs >= 0.0){
+                using namespace outrostage;
+                const double lp = std::clamp((globalMs - outroTiltStartMs) / LANE_OUT_MS, 0.0, 1.0);
+                const double tp = std::clamp((globalMs - outroTiltStartMs - LANE_OUT_MS) / TILT_MS, 0.0, 1.0);
+                const double ap = std::clamp((globalMs - outroTiltStartMs - LANE_OUT_MS - TILT_MS) / APPROACH_MS, 0.0, 1.0);
+                const double e  = easeInOutCubic(tp);
+                ctx.terrainTiltDeg = laneTiltDeg + (90.0 - laneTiltDeg) * e;   // レーンは傾けない（消えるまで今の角度のまま）
+                ctx.terrainLift    = LIFT * e;
+                ctx.terrainPivotY  = judgeY + (HORIZON_Y - judgeY) * easeInOutCubic(ap);
+                const double fadeP = lp;
+                ctx.hideLanes      = (fadeP >= 1.0);   // 消しきったら、レーンはもう描かない（レーンの絵が作れない環境でも消える）
+                ctx.laneIntro      = laneLayerTex ? 1.0 - fadeP : 1.0;
+                ctx.laneFrameIntro = 0.0;
+                ctx.laneOutro      = true;
+                ctx.hideHud        = true;
+                ctx.terrainLaneHide = 1.0 - fadeP;   // レーンが消えていくのに合わせて、真ん中の地形を出す
+                cyberTerrain.setSpeedScale(1.0 + (APPROACH_SPEED - 1.0) * std::sin(3.14159265358979 * ap));
+                // 地形の世界の Cube へ近づく：距離を CUBE_FAR_D → cubeNearD() へ（遠い所ほど速く縮める＝見た目の大きさがなめらかに増える）
+                ctx.stageCubeD = cubeNearD() * std::pow(CUBE_FAR_D / cubeNearD(), 1.0 - easeInOutCubic(ap));
             }
         }
 
@@ -859,13 +928,50 @@ GameScene playGame(SDL_Window* window, SDL_Renderer* renderer, const std::string
             //ノーツの判定処理 noteJudge.h
             NoteJudge(ctx, tex, sq);
 
+            // 最後のノーツの判定が決まった瞬間（残っているノーツが全部、取られていて、押しているロングも無い）：
+            //   その時点でフルコンボ・ALL PERFECT・S-ALL PERFECT なら、終わりの演出を始める
+            //   （取ったノーツは少し後で消されるので、最後のノーツを取ったフレームでは、まだ notes に残っている）
+            if(!clearChecked && !notes.empty() &&
+               std::all_of(notes.begin(), notes.end(), [](const Note& n){ return n.isHit && !n.isHolding; })){
+                clearChecked = true;
+                ClearKind kind = ClearKind::None;
+                if(tutorial == nullptr && (test != nullptr || !isAutoplay)){
+                    if(isAP && isSAP) kind = ClearKind::SAllPerfect;
+                    else if(isAP)     kind = ClearKind::AllPerfect;
+                    else if(isFC)     kind = ClearKind::FullCombo;
+                }
+                if(kind != ClearKind::None){
+                    clearFx.start(renderer, kind, globalMs);
+                    clearStartMs = globalMs;
+                }
+            }
+
             //ノーツの消去処理 renderGame.h
             erase_some(ctx);
 
-            // 曲が終わってノーツも全部なくなった：終わりの演出（レーンをグリッチで消す）を始め、終わったらリザルトへ
-            if(!Mix_PlayingMusic() && notes.empty() && nextScene != GameScene::Shutdown){
+            // 曲が終わってノーツも全部なくなった：終わりの演出を始め、終わったらリザルトへ
+            //   チュートリアル以外は「倒す・近づく」（フルコンボなどの演出が終わってから倒し始める）
+            if(stageOutro && !Mix_PlayingMusic() && notes.empty() && nextScene != GameScene::Shutdown){
                 if(outroStartMs < 0.0) outroStartMs = globalMs;
-                if(globalMs - outroStartMs >= LANE_OUTRO_MS + OUTRO_HOLD_MS){
+                if(outroTiltStartMs < 0.0 && (!clearFx.active() || globalMs >= clearStartMs + clearFx.totalMs())){
+                    outroTiltStartMs = globalMs;
+                }
+                if(outroTiltStartMs >= 0.0 &&
+                   globalMs >= outroTiltStartMs + outrostage::LANE_OUT_MS + outrostage::TILT_MS + outrostage::APPROACH_MS + 80.0){
+                    running = false;
+                    nextScene = GameScene::Result;
+                    g_outroHandoff.valid = true;   // リザルト画面は、この続きから始める
+                    g_outroHandoff.terrainOffset = cyberTerrain.offset();
+                    g_outroHandoff.cubeT = ctx.musicTimeExact * 0.0012;   // Cube の回り方（renderGame.h と同じ時計）
+                }
+            }
+            // チュートリアル：レーンをグリッチで消し、終わったらリザルトへ（前と同じ）
+            else if(!Mix_PlayingMusic() && notes.empty() && nextScene != GameScene::Shutdown){
+                if(outroStartMs < 0.0) outroStartMs = globalMs;
+                // レーンを消し終わり、終わりの演出も終わってから（演出がまだ途中なら、終わるまで待つ）
+                double endAt = outroStartMs + LANE_OUTRO_MS + OUTRO_HOLD_MS;
+                if(clearFx.active()) endAt = std::max(endAt, clearStartMs + clearFx.totalMs() + OUTRO_HOLD_MS);
+                if(globalMs >= endAt){
                     running = false;
                     nextScene = GameScene::Result;
                 }
@@ -907,6 +1013,29 @@ GameScene playGame(SDL_Window* window, SDL_Renderer* renderer, const std::string
         //ノーツの描画・アニメーション処理（この中で SDL_RenderPresent している）
                 renderGamePlayScreen(ctx, tex, sq, currentNoteSpeed, laneX, false, &boxFx);
 
+        // 曲の終わりの演出：消していくもの（右のウィンドウ・左下右下の文字）を、透明な絵に描いてからグリッチで消す
+        //   倒し始めてから HUD_OUT_MS で消えきる。消えきったら描かない
+        auto drawHudOut = [&](auto&& drawFn){
+            if(outroTiltStartMs < 0.0){ drawFn(); return; }
+            const double hp = (globalMs - outroTiltStartMs) / outrostage::HUD_OUT_MS;
+            if(hp >= 1.0) return;
+            if(!hudOutLayer){
+                hudOutLayer = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_TARGET, SCREEN_W, SCREEN_H);
+                if(hudOutLayer) SDL_SetTextureBlendMode(hudOutLayer, SDL_BLENDMODE_BLEND);
+            }
+            if(!hudOutLayer) return;   // 絵が作れない環境：すぐ消す
+            SDL_Texture* prevTarget = SDL_GetRenderTarget(renderer);
+            SDL_SetRenderTarget(renderer, hudOutLayer);
+            SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
+            SDL_SetRenderDrawColor(renderer, 0, 0, 0, 0);
+            SDL_RenderClear(renderer);
+            SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+            drawFn();
+            SDL_SetRenderTarget(renderer, prevTarget);
+            const SDL_Rect full = {0, 0, SCREEN_W, SCREEN_H};
+            drawGlitchTexture(renderer, hudOutLayer, full, 1.0 - hp);   // 出てくるグリッチの逆（1 → 0）
+        };
+
         // 右の RANK / JUDGE ウィンドウ（ポーズメニューより奥に描く）
         //   時計は globalMs（ポーズ中は止まる）なので、出てくる途中でポーズしてもアニメーションが止まる
         //   RANK は「画面に出しているスコア」（右上の数字のカウントアップ）で評価とバーを決める
@@ -914,8 +1043,10 @@ GameScene playGame(SDL_Window* window, SDL_Renderer* renderer, const std::string
         {
             const double sceneMs = globalMs - sceneStartMs;
             rankPanel.update(lastDisplayScoreValue, sceneMs);
-            rankPanel.draw(renderer, sceneMs);
-            judgePanel.draw(renderer, sceneMs);
+            drawHudOut([&](){
+                rankPanel.draw(renderer, sceneMs);
+                judgePanel.draw(renderer, sceneMs);
+            });
         }
 
         // sceneTex を、画面の真ん中を中心に (1 + ズーム) 倍にして画面に貼る
@@ -954,7 +1085,8 @@ GameScene playGame(SDL_Window* window, SDL_Renderer* renderer, const std::string
         }
 
         // 曲の進み具合のバー（画面の上の端。低音のズームの後に描くので、ズームで画面の外に押し出されない）
-        if(songLengthMs > 0.0){
+        //   曲の終わりの演出（倒す・近づく）の間は出さない
+        if(songLengthMs > 0.0 && outroTiltStartMs < 0.0){
             const double progress = std::clamp(musicTimeExact / songLengthMs, 0.0, 1.0);
             const float w = static_cast<float>(SCREEN_W * progress);
             if(w > 0.0f){
@@ -966,7 +1098,10 @@ GameScene playGame(SDL_Window* window, SDL_Renderer* renderer, const std::string
         }
 
         // 左下の難易度・右下の曲名（低音のズームの後に描くので、ズームで画面の外に押し出されない）
-        infoHud.draw(renderer, std::clamp((globalMs - sceneStartMs - HUD_START) / HUD_MS, 0.0, 1.0));
+        drawHudOut([&](){ infoHud.draw(renderer, std::clamp((globalMs - sceneStartMs - HUD_START) / HUD_MS, 0.0, 1.0)); });
+
+        // フルコンボ・ALL PERFECT・S-ALL PERFECT の終わりの演出（低音のズームの後・ポーズメニューの手前）
+        clearFx.draw(renderer, globalMs);
 
         // ポーズメニュー：開いた直後はグリッチで出す
         if(pauseMenu.isActive() && realMs - pauseOpenedMs < PAUSE_GLITCH_MS){
@@ -1022,6 +1157,7 @@ GameScene playGame(SDL_Window* window, SDL_Renderer* renderer, const std::string
     outResult.score = scoreTracker.getScore();
     outResult.maxCombo = scoreTracker.getMaxComboAchieved();
     outResult.isAP = isAP;
+    outResult.isSAP = isAP && isSAP;
     outResult.isFC = isFC;
     outResult.perfectCount = scoreTracker.getPerfectCount();
     outResult.goodCount = scoreTracker.getGoodCount();
@@ -1029,6 +1165,19 @@ GameScene playGame(SDL_Window* window, SDL_Renderer* renderer, const std::string
     outResult.missCount = scoreTracker.getMissCount();
     outResult.timings = timingLog;
     outResult.isAutoplay = isAutoplay;
+    // ResultData に無い値は g_resultExtra で渡す（Play/OutroStage.h）
+    g_resultExtra.valid = true;
+    g_resultExtra.sPerfectCount = scoreTracker.getSPerfectCount();
+    g_resultExtra.percent = scoreTracker.getPercent();
+    g_resultExtra.scorePath = selectedScorePath;
+    // PERFECT だけ（S-PERFECT を除く）の FAST / LATE：PERFECT の判定のうち、ズレが S-PERFECT の幅（S_PERFECT_MS）より大きいもの
+    //   S-PERFECT かどうかは noteJudge.h と同じく「ズレの大きさ ≤ S_PERFECT_MS」で決める
+    g_resultExtra.perfectFast = g_resultExtra.perfectLate = 0;
+    for(const TimingSample& ts : timingLog){
+        if(ts.judgeType != 1 || std::abs(static_cast<int>(ts.diffMs)) <= S_PERFECT_MS) continue;
+        if(ts.diffMs < 0) g_resultExtra.perfectFast++;
+        else if(ts.diffMs > 0) g_resultExtra.perfectLate++;
+    }
 
     visualizer.detach();
 
@@ -1038,12 +1187,18 @@ GameScene playGame(SDL_Window* window, SDL_Renderer* renderer, const std::string
     if(nextScene == GameScene::Result && !isAutoplay && test == nullptr && cubeHud.earned > 0){
         saveCubeWallet(cubeHud.base + cubeHud.earned);
     }
+    // 自分の記録（ハイスコア・クリア状況）を残す（Records.h）：曲を最後まで遊んでリザルトへ進んだときだけ。
+    //   オートプレイ・譜面エディタのテストプレイ・チュートリアルは残さない。選曲画面の曲のウィンドウで見られる
+    if(nextScene == GameScene::Result && !isAutoplay && test == nullptr && tutorial == nullptr){
+        saveRecord(selectedScorePath, selectedDifficulty, outResult.score, outResult.isFC, outResult.isAP, outResult.isSAP);
+    }
     if(cubeHud.label) SDL_DestroyTexture(cubeHud.label);
     if(sceneTex) SDL_DestroyTexture(sceneTex);
     if(blurTex) SDL_DestroyTexture(blurTex);
     if(blurMaskTex) SDL_DestroyTexture(blurMaskTex);
     if(laneLayerTex) SDL_DestroyTexture(laneLayerTex);
     if(pauseLayer) SDL_DestroyTexture(pauseLayer);
+    if(hudOutLayer) SDL_DestroyTexture(hudOutLayer);
     infoHud.destroy();
 
     Mix_HaltMusic();

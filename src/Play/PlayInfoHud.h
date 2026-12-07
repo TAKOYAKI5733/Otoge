@@ -79,15 +79,13 @@ public:
         drawHolo(r, title_, titleX_, yTitle, HOLO_FRONT_COLOR, appear, 23u);
     }
 
-private:
+    // ----- SHOP の購入のウィンドウでも、同じ見た目の難易度を出すために外から使えるようにしたもの -----
+    //   makeFitted で文字の絵を作り、drawHolo で描く（使い終わったら tex を SDL_DestroyTexture）
     struct Text{
         SDL_Texture* tex = nullptr;
         int w = 0, h = 0;
         float scale = 1.0f;
     };
-    Text diff_, title_;
-    float diffX_ = 0, titleX_ = 0;
-    SDL_Color diffColor_ = {255, 255, 255, 255};
 
     // 選曲画面の難易度の色と同じ決め方（名前に含まれるキーワードで決める。どれも無ければ白）
     static SDL_Color difficultyColorOf(const std::string& name){
@@ -196,4 +194,9 @@ private:
             holoTexQuad(r, t.tex, x + shift, y + H * v0, W, H * (v1 - v0), v0, v1, SDL_Color{lit.r, lit.g, lit.b, static_cast<Uint8>(a)});
         }
     }
+
+private:
+    Text diff_, title_;
+    float diffX_ = 0, titleX_ = 0;
+    SDL_Color diffColor_ = {255, 255, 255, 255};
 };

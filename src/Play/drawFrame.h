@@ -8,7 +8,7 @@
 // ===== ノーツの形（判定ボックスとノーツ描画の両方で使う。ここだけ直せば両方そろう） =====
 inline constexpr float NOTE_SIDE_MARGIN = 8.0f;    // ノーツの左右それぞれの、レーンとの隙間(px)
 inline constexpr float NOTE_HEAD_H      = 30.0f;   // ノーツのヘッドの高さ(px)
-inline constexpr float NOTE_RADIUS      = 4.0f;    // ノーツの角の丸み(px)
+inline constexpr float NOTE_RADIUS      = 2.0f;    // ノーツの角の丸み(px)。ヘッドの高さ（30px）の半分まで。大きいほど丸い（前は 4）
 
 // ===== 隠れているレーン（laneActive が false）のノーツ =====
 //   レーンが閉じている間のノーツは、「本来の色のまま半透明」の中身 ＋ 「濃いめの縁取り」で描く。
@@ -385,7 +385,7 @@ inline SDL_Color laneBaseColor(int /*i*/){
 //    どれも時間とともに弱くなる（30ms ごとに形が変わる）
 //    判定・ノーツには一切さわらない（線の描き方だけ）
 // =====================================================================
-inline constexpr double LANE_LINE_ALL_MS       = 800.0;  // 始まりの演出の後、7 本とも出しておく時間(ms)
+inline constexpr double LANE_LINE_ALL_MS       = 3000.0;  // 始まりの演出の後、7 本とも出しておく時間(ms)
 inline constexpr double LANE_LINE_OUT_INTRO_MS = 450.0;   // 始まりの後に、要らない線を消すグリッチの長さ(ms)
 inline constexpr double LANE_LINE_FX_MS        = 250.0;   // プレイ中にレーンが開く・閉じるときのグリッチの長さ(ms)
 inline constexpr int    LANE_LINE_BANDS        = 18;      // 線を分ける切れ端の数

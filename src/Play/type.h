@@ -3,7 +3,9 @@
 #pragma once
 
 #include "GameCommon.h"
+#include "SpeedEasing.h"   // A_SpeedEvent・B_SpeedEvent のイージング（自分で作った曲線 EaseCurve）
 #include <climits>   // INT32_MIN
+#include <memory>
 
 enum class NoteType{
     Normal,
@@ -20,6 +22,7 @@ struct Effect{
     int32_t spawnTime;
     uint32_t duration = 300; //300[ms]
     int judgeType = 0;
+    bool sPerfect = false;   // S-PERFECT（±40ms）で取った：破裂を S-PERFECT の色（上が黄色・下が水色）にする（Play/BurstFx.h）
 };
 
 struct Note{
@@ -32,6 +35,7 @@ struct Note{
     int32_t durationMs = 0;
     int32_t lastTickTime = 0;
     bool isHolding = false;
+    int  holdJudge = 4;   // ロングの始点の判定（4 = S-PERFECT、1 = PERFECT、2 = GOOD、3 = FAIR）。押している間の文字とエフェクトの色に使う
 
     bool isFailed = false;
     int32_t failCutTime = 0;
@@ -56,6 +60,10 @@ struct Note{
     // ロングの中継点（コンボだけが増える時刻）。譜面を読んだときに決めて、プレイ中は変えない
     std::vector<int32_t> tickTimes;
     size_t nextTick = 0;   // 次に判定する中継点の番号
+
+    // 位置が決まっているノーツ音を、もう鳴らした（か、鳴らす予約をした）か（noteJudge.h の playFixedSound）
+    bool seHeadDone = false;   // 始点（ドラッグ・つながったロングの始点・オートプレイのノーツ）
+    bool seEndDone  = false;   // ロングの終点
 };
 
 struct JudgeEffect{
@@ -73,6 +81,9 @@ struct JudgeEffect{
 //   ノーツの位置を「座標を求める式」で出すときの速さ（倍率）を、ある時刻から変える。
 //   画面のノーツ全部の間隔が一緒に伸び縮みする（位置 = (ノーツの時刻 − 今) × 速さ）
 //   譜面ファイルでは今まで通り "speedEvents" に入る
+//   レーンごと：lane（左端のレーン 0〜5）〜 lane + width − 1 のレーンのノーツだけに効く（いつもは 0 と 6 ＝ 全部のレーン）
+//   レーンごとの速さは Play/LaneSpeed.h（updateLaneNoteSpeeds）で決める
+//   イージング：easing の番号（Play/SpeedEasing.h）。100 = 自分で作った曲線（curve。譜面の "easeCurve"）
 struct A_SpeedEvent{
     int32_t triggerTime;
     int32_t duration = 500;
@@ -80,6 +91,11 @@ struct A_SpeedEvent{
     double startSpeed = 1.0;
     int easing;
     bool isTriggered = false;
+    int lane = 0;                          // 効くレーンの左端
+    int width = 6;                         // 効くレーンの数（6 = 全部のレーン）
+    double laneStart[7] = {};              // レーンごと（0〜5）と全体（6）の、変わり始めた瞬間の速さ
+    bool   laneTriggered[7] = {};          // レーンごと（0〜5）と全体（6）で、もう始まったか
+    std::shared_ptr<const EaseCurve> curve;   // easing = 100（EASE_CUSTOM）のときの曲線。それ以外は nullptr（一番最後に置く）
 };
 // 前の名前でも使えるようにしておく（loadScore.h・updateSpeed.h などは SpeedEvent のままで動く）
 using SpeedEvent = A_SpeedEvent;

@@ -1,0 +1,67 @@
+{
+  "bgm": "08 M1LLI0N PP.mp3",
+  "composer": "Camellia",
+  "difficulties": [
+    {
+      "bpm": 234.0,
+      "bpmEvents": [],
+      "chartCreator": "TKYK.env",
+      "level": "0",
+      "name": "EASY",
+      "notes": [],
+      "sigDen": 4,
+      "sigNum": 4,
+      "speedEvents": []
+    },
+    {
+      "bpm": 234.0,
+      "bpmEvents": [],
+      "chartCreator": "TKYK.env",
+      "level": "0",
+      "name": "HARD",
+      "notes": [],
+      "sigDen": 4,
+      "sigNum": 4,
+      "speedEvents": []
+    },
+    {
+      "bpm": 234.0,
+      "bpmEvents": [],
+      "chartCreator": "TKYK.env",
+      "level": "17",
+      "name": "MASTER(4LINE)",
+      "notes": [],
+      "sigDen": 4,
+      "sigNum": 4,
+      "speedEvents": []
+    },
+    {
+      "bpm": 234.0,
+      "bpmEvents": [],
+      "chartCreator": "TKYK.env",
+      "level": "0",
+      "name": "MASTER(6LINE)",
+      "notes": [],
+      "sigDen": 4,
+      "sigNum": 4,
+      "speedEvents": []
+    },
+    {
+      "bpm": 234.0,
+      "bpmEvents": [],
+      "chartCreator": "TKYK.env",
+      "level": "1.0e+6",
+      "name": "THE MILLION",
+      "notes": [],
+      "sigDen": 4,
+      "sigNum": 4,
+      "speedEvents": []
+    }
+  ],
+  "genres": [
+    "Inst."
+  ],
+  "offset": 0.0,
+  "previewStart": 148718.0,
+  "price": 0
+}

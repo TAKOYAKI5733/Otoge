@@ -1,25 +1,24 @@
 #pragma once
 
 // =====================================================================
-//  CubeShowcase.h — 画面の真ん中の「回る台座 ＋ 立方体」（選曲画面・メニュー画面で共通）
+//  CubeShowcase.h — 画面の真ん中の「回る立方体」（選曲画面・メニュー画面で共通）
 //    SelectScene.cpp から取り出した。中身の説明は下のそれぞれのコメントを参照
 // =====================================================================
 
 #include "GameCommon.h"
 #include "Play/PlaySceneManager.h"   // drawCube・drawThickLine・BURST_SQ_*・HOLO_* など（renderGame.h / drawFrame.h）
+#include "SphereBackdrop.h"          // 背景の球の向き（sphereViewMatrix）：Cube の見え方を、球の上の見ている場所に合わせる
 #include <algorithm>
 #include <cmath>
 #include <vector>
 
 // =====================================================================
-//  画面の真ん中の奥：回り続ける四角の台座 ＋ その上で回る立方体
+//  画面の真ん中の奥：中に逆回転の小さな立方体が入った、回る立方体
 //
-//  ・台座：プレイ画面の破裂エフェクトの「重なった四角」（BURST_SQ_SIZE・ALPHA・THICK を同じ値で使う）
-//    床に置いた板に見えるよう、縦を PEDESTAL_FLAT 倍につぶして描く（斜め上から見た形）。
-//    大きい四角を一番下に、小さい四角ほど少し上に重ね、段のある台座にする。
-//    ずっと同じ速さで回り続け、小さい四角ほど少しずつ速く回る（向きは破裂と同じく交互）
-//      回る速さ = PEDESTAL_SPIN × (1 + PEDESTAL_SPIN_STEP × 段の番号)
-//  ・立方体：プレイ画面の左上の Cube のアイコン（renderGame.h の drawCube）と同じ回り方で、大きく描く
+//  ・立方体：プレイ画面の左上の Cube のアイコンと同じ回り方で、大きく描く。中に CUBE_CORE_SCALE 倍の立方体が逆向きに回る
+//    向きは背景の球の上下の軸（線が 1 点に集まる所を通る軸）に合わせる（showcaseWorldMatrix）。Cube の中心は軸の上
+//  ・隠し要素の十二面体も、同じように中に逆回転の小さな十二面体が入る
+//  ・前の台座（重なった四角）は描かない。PEDESTAL_* は、立方体の位置を決めるためだけに残している
 //  ・一覧・ジャケット・文字より先に描くので、いつも一番奥（背景のすぐ手前）になる
 // =====================================================================
 inline constexpr float PEDESTAL_SIZE      = 230.0f;   // 一番大きい四角の 1 辺(px)。回ると横幅は最大 √2 倍（約 325px）になるので、
@@ -215,16 +214,75 @@ inline void drawDodecahedron(SDL_Renderer* r, float cx, float cy, float radius, 
     }
 }
 
+// 3×3 の行列の掛け算 O = A × B
+inline void showcaseMul(const double A[9], const double B[9], double O[9]){
+    for(int i = 0; i < 3; i++) for(int j = 0; j < 3; j++)
+        O[i * 3 + j] = A[i * 3] * B[j] + A[i * 3 + 1] * B[3 + j] + A[i * 3 + 2] * B[6 + j];
+}
+
+// 「球の世界」→ 画面 の回転 W（Cube の座標：x が右・y が下・z が奥）
+//   ・球の世界：上下の軸（y）が、球の線が 1 点に集まる所（北極・南極）を通る軸
+//   ・台座はこの軸に垂直な板で、軸が台座の真ん中を通る。Cube の中心も軸の上にある
+//   ・球を見上げる（pitch が大きい）ほど、軸の上の端（北極）が画面の真ん中に寄り、台座を上から見る形になる。
+//     真上（pitch = 90°。北極が画面の真ん中）まで見上げると、軸がこちらを向いて、台座を真上から見る
+//   ・横に回す（yaw）と、台座と Cube は軸のまわりを回る。向きは、背景の線をつかんで動かした向きと同じ（手前の辺が同じ向きへ動く）
+//   作り方：y が上の座標で Rx(−pitch)·Ry(−yaw)（背景の球の回転の角度を逆にしたもの）を作り、y が下の座標に直す（C R C。C = y を反転）
+inline void showcaseWorldMatrix(double W[9]){
+    const double yaw = -g_sphereCam.yaw, pitch = -g_sphereCam.pitch;
+    const double cy = std::cos(yaw), sy = std::sin(yaw), cp = std::cos(pitch), sp = std::sin(pitch);
+    const double Ry[9] = {cy, 0, -sy, 0, 1, 0, sy, 0, cy};
+    const double Rx[9] = {1, 0, 0, 0, cp, -sp, 0, sp, cp};
+    double R[9];
+    showcaseMul(Rx, Ry, R);
+    const double C[3] = {1.0, -1.0, 1.0};
+    for(int i = 0; i < 3; i++) for(int j = 0; j < 3; j++) W[i * 3 + j] = R[i * 3 + j] * C[i] * C[j];
+}
+
+// Cube にかける回転（台座と同じ W。Cube は自分の回転の後に、W で世界の向きに合わせる）
+inline void showcaseViewMatrix(double V[9]){
+    showcaseWorldMatrix(V);
+}
+
+// ===== Cube の見え方を、背景の球の上の「見ている場所」に合わせる =====
+//   Cube を球の真ん中に置き、自分は球の上から Cube を見ていると考える。
+//   Cube 自身の回転 M（X 軸 → Y 軸 → Z 軸の順。drawCube と同じ）の後に、球を回した向き V をかける：M' = V × M
+//     ・V は sphereViewMatrix（y が上がプラス）を、Cube の座標（y が下がプラス）に直したもの：V = C R C（C = y を反転）
+//   drawCube は角度 3 つ（ax, ay, az）しか受け取らないので、M' を同じ順番の角度に分け直す
+//     M' = Rz(c)·Ry(b)·Rx(a) のとき：b = asin(−M'[2][0])、a = atan2(M'[2][1], M'[2][2])、c = atan2(M'[1][0], M'[0][0])
+inline void showcaseViewAngles(float ax, float ay, float az, float& oax, float& oay, float& oaz){
+    const double ca = std::cos(ax), sa = std::sin(ax), cb = std::cos(ay), sb = std::sin(ay), cc = std::cos(az), sc = std::sin(az);
+    const double Rx[9] = {1, 0, 0, 0, ca, -sa, 0, sa, ca};
+    const double Ry[9] = {cb, 0, sb, 0, 1, 0, -sb, 0, cb};
+    const double Rz[9] = {cc, -sc, 0, sc, cc, 0, 0, 0, 1};
+    auto mul = [](const double A[9], const double B[9], double O[9]){
+        for(int i = 0; i < 3; i++) for(int j = 0; j < 3; j++)
+            O[i * 3 + j] = A[i * 3] * B[j] + A[i * 3 + 1] * B[3 + j] + A[i * 3 + 2] * B[6 + j];
+    };
+    double T[9], M[9], V[9], O[9];
+    mul(Ry, Rx, T);
+    mul(Rz, T, M);
+    showcaseViewMatrix(V);
+    mul(V, M, O);
+    oay = static_cast<float>(std::asin(std::clamp(-O[6], -1.0, 1.0)));
+    oax = static_cast<float>(std::atan2(O[7], O[8]));
+    oaz = static_cast<float>(std::atan2(O[3], O[0]));
+}
+
 // 真ん中の形を描く（立方体 or 十二面体）。グリッチの色ずれ用に、辺の色と面の濃さを変えられる
+//   向きは、自分の回転（t で回る）に、背景の球の向きを重ねたもの（showcaseViewAngles）
+//   外はガラスのような形（辺が淡く光り、面が少しだけ映り込む）、中に CUBE_CORE_SCALE 倍の光る形（完全に塗りつぶす）を入れ、
+//   外と逆向きに回す（GemRender.h。renderGame.h の drawCubeWithCore と同じ）。外の奥の面 → 中 → 外の手前の面の順に描く
 inline void drawShowcaseShape(SDL_Renderer* r, bool dodeca, float x, float y, float t, SDL_Color edge, float faceMul, float alpha){
-    if(dodeca){
-        drawDodecahedron(r, x, y, SHOWCASE_CUBE_SIZE * 0.87f, 0.5f + t * 0.4f, t, 0.3f,
-                         SDL_Color{60, 70, 95, 255}, alpha, edge, faceMul * 2.0f);
-    }
-    else{
-        drawCube(r, x, y, SHOWCASE_CUBE_SIZE, 0.5f + t * 0.4f, t, 0.3f,
-                 SDL_Color{60, 70, 95, 255}, alpha, 1.0f, 1.0f, edge, faceMul * 2.0f);
-    }
+    float ax, ay, az, iax, iay, iaz;
+    showcaseViewAngles(0.5f + t * 0.4f, t, 0.3f, ax, ay, az);       // 外
+    showcaseViewAngles(0.5f - t * 0.4f, -t, 0.3f, iax, iay, iaz);   // 中（逆向き）
+    const GemPoly& P = dodeca ? gemDodeca() : gemCube();
+    //   大きさ：立方体は 1 辺 = SHOWCASE_CUBE_SIZE（頂点 ±1 → 半分）、十二面体は外接球の半径 = SHOWCASE_CUBE_SIZE × 0.87（頂点の半径 √3）
+    const float s = dodeca ? SHOWCASE_CUBE_SIZE * 0.87f / std::sqrt(3.0f) : SHOWCASE_CUBE_SIZE * 0.5f;
+    drawGemGlass(r, P, x, y, s, ax, ay, az, alpha, edge, faceMul, [&](bool bleed){
+        // グリッチの色ずれの写し（faceMul = 0）には中を描かない
+        if(faceMul > 0.0f) drawGemCore(r, P, x, y, s * CUBE_CORE_SCALE, iax, iay, iaz, alpha * CUBE_CORE_ALPHA, GEM_CUBE_COLOR, bleed);
+    });
 }
 
 // 立方体の中心（クリックの当たり判定・ウィンドウの線に使う）
@@ -259,19 +317,12 @@ inline void draw_CubeShowcase(SDL_Renderer* renderer){
     g_showcase.cubeT += 0.0012 * mul * dt;
     g_showcase.boost *= std::exp(-dt / SPIN_DECAY_MS);
 
-    // 台座：大きい四角（下の段）から順に
-    for(int k = 0; k < BURST_SQ_COUNT; k++){
-        const float size  = PEDESTAL_SIZE * BURST_SQ_SIZE[k];
-        const float angle = 0.785398f + static_cast<float>(g_showcase.pedestal[k]);   // 45°（ひし形）から回る
-        const float y     = PEDESTAL_Y - PEDESTAL_STEP_PX * k;
-        SDL_Color c = HOLO_FRONT_COLOR;
-        c.a = static_cast<Uint8>(255.0f * BURST_SQ_ALPHA[k]);
-        drawFlatSquareFrame(renderer, cx, y, size, angle, PEDESTAL_FLAT, BURST_SQ_THICK[k], c);
-    }
-
-    // 立方体：一番上の段の少し上に置く（左上の Cube のアイコンと同じ回り方）
+    // 台座は描かない（中に逆回転の立方体が入った Cube だけ）
     float cubeX, cubeY;
     showcaseCubeCenter(cubeX, cubeY);
+    (void)cx;
+
+    // 立方体：一番上の段の少し上に置く（左上の Cube のアイコンと同じ回り方）
     const float t = static_cast<float>(std::fmod(g_showcase.cubeT, 2000.0 * 3.14159265358979));
 
     // 隠し要素の段階を進める：変わる途中（グリッチ）→ 十二面体 → 戻る途中（グリッチ）→ 立方体

@@ -1,0 +1,56 @@
+{
+  "bgm": "02 1nput This 2 Y0ur Spine.mp3",
+  "composer": "Camellia",
+  "difficulties": [
+    {
+      "bpm": 160.0,
+      "bpmEvents": [],
+      "chartCreator": "TKYK.env",
+      "level": "0",
+      "name": "EASY",
+      "notes": [],
+      "sigDen": 4,
+      "sigNum": 4,
+      "speedEvents": []
+    },
+    {
+      "bpm": 160.0,
+      "bpmEvents": [],
+      "chartCreator": "TKYK.env",
+      "level": "0",
+      "name": "HARD",
+      "notes": [],
+      "sigDen": 4,
+      "sigNum": 4,
+      "speedEvents": []
+    },
+    {
+      "bpm": 160.0,
+      "bpmEvents": [],
+      "chartCreator": "TKYK.env",
+      "level": "15",
+      "name": "MASTER(4LINE)",
+      "notes": [],
+      "sigDen": 4,
+      "sigNum": 4,
+      "speedEvents": []
+    },
+    {
+      "bpm": 160.0,
+      "bpmEvents": [],
+      "chartCreator": "TKYK.env",
+      "level": "0",
+      "name": "MASTER(6LINE)",
+      "notes": [],
+      "sigDen": 4,
+      "sigNum": 4,
+      "speedEvents": []
+    }
+  ],
+  "genres": [
+    "Inst."
+  ],
+  "offset": 0.0,
+  "previewStart": 85500.0,
+  "price": 8800
+}

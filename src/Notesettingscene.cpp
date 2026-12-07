@@ -28,6 +28,7 @@
 #include "Play/LaneTilt.h"
 #include "TapSound.h"
 #include "HoloWindow.h"   // ウィンドウの見た目（Cube の色のホログラム・走査線・たまにグリッチ）
+#include "ShopData.h"     // 装備しているノーツスキン（プレビューにも同じ見た目を使う）
 
 #include <cmath>
 #include <cstdint>
@@ -203,6 +204,7 @@ GameScene noteSettingScene(SDL_Window* window, SDL_Renderer* renderer, PlayerSet
     bool prevPressed[6] = {false, false, false, false, false, false};
     int comboCount = 0;
     bool isAP = true, isFC = true;
+    bool isSAP = true;
 
     ScoreTracker scoreTracker;
     scoreTracker.init(1000000);   // ノーツは終わりが無いので、とても大きい数にしておく（スコアはほぼ動かない）
@@ -400,6 +402,7 @@ GameScene noteSettingScene(SDL_Window* window, SDL_Renderer* renderer, PlayerSet
         }
     };
     auto isLocked = [&](int item){ (void)item; return false; };   // 今は変えられない項目は無い
+    const std::string noteSkin = shopEquippedSkin();   // 装備しているノーツスキン（Play/NoteSkin.h）
 
     while(running){
         // ===== 時刻 =====
@@ -506,6 +509,8 @@ GameScene noteSettingScene(SDL_Window* window, SDL_Renderer* renderer, PlayerSet
             .keyBeamRatio = edit.keyBeamPercent / 100.0
         };
         ctx.lastTimedJudge = &lastTimedJudge;
+        ctx.noteSkin = noteSkin;
+        ctx.isSAP = &isSAP;
 
         // ===== 判定（PlayScene と同じ順番） =====
         if(autoplay) applyAutoplay(ctx, prevMusicTime);

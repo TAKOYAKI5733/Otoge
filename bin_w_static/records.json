@@ -1,0 +1,51 @@
+{
+  "scores\\Primary\\Awaken.json#0": {
+    "ap": false,
+    "fc": false,
+    "plays": 1,
+    "sap": false,
+    "score": 997199
+  },
+  "scores\\Primary\\White Lady.json#0": {
+    "ap": false,
+    "fc": true,
+    "plays": 1,
+    "sap": false,
+    "score": 999855
+  },
+  "scores\\Primary\\プラスチックアドベンチャー.json#0": {
+    "ap": false,
+    "fc": true,
+    "plays": 2,
+    "sap": false,
+    "score": 999243
+  },
+  "scores\\Tera_io\\+ERABY+E CONNEC+10N.json#2": {
+    "ap": false,
+    "fc": true,
+    "plays": 4,
+    "sap": false,
+    "score": 999192
+  },
+  "scores\\Tera_io\\Compute It With Some Devilish Alcoholic Steampunk Engines.json#1": {
+    "ap": true,
+    "fc": true,
+    "plays": 1,
+    "sap": true,
+    "score": 0
+  },
+  "scores\\Tera_io\\Compute It With Some Devilish Alcoholic Steampunk Engines.json#2": {
+    "ap": false,
+    "fc": false,
+    "plays": 5,
+    "sap": false,
+    "score": 999356
+  },
+  "scores\\Tera_io\\M1LLI0N PP.json#2": {
+    "ap": true,
+    "fc": true,
+    "plays": 1,
+    "sap": true,
+    "score": 0
+  }
+}

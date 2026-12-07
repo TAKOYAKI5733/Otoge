@@ -1,6 +1,7 @@
 #include "GameCommon.h"
 #include "ScoreMirror.h"   // 保存した譜面を、ビルド用の scores フォルダにも書く
 #include "SongGenre.h"     // 楽曲のジャンル（Pops・Vocaloid など。譜面の "genres"）
+#include <array>
 #include <nlohmann/json.hpp>
 #include <limits>
 #include <cfloat>
@@ -10,12 +11,15 @@
 #include <cstring>
 #include <ctime>       // ブループリントにコピーした時刻を出す
 #include <functional>
+#include <filesystem>  // マイプリセット（config/easing_presets.json）を保存するフォルダを作る
+#include <fstream>
 #include "Editortempo.h"
 #include "bpmdetect.h"
 #include "musicAnalyze.h"   // Music Settings：オフセット・BPM・BPM の変化を自動で決める
 #include "InputBinding.h"   // キー設定（レーンのキー）を読む：キーボード配置モードで使う
 #include "Play/drawFrame.h"      // NOTE_SIDE_MARGIN などノーツの形（プレイ画面と共通）
 #include "Play/roundedRect.h"    // 角丸の描画（プレイ画面と共通）
+#include "Play/SpeedEasing.h"    // A_SPEED・B_SPEED のイージング（プリセット・自分で作った曲線。プレイ画面と共通）
 #include "imgui.h"
 #include "imgui_internal.h"   // BringWindowToDisplayFront：配置のウィンドウをパネルより手前に保つ
 #include "imgui_impl_sdl2.h"
@@ -55,13 +59,24 @@ inline int noteTypeToComboIndex(int typeValue){
 //   A_SpeedEvent（前の SPEED）：座標の式の速さ。画面のノーツの間隔が一緒に伸び縮みする → 譜面の "speedEvents"
 //   B_SpeedEvent              ：速度の式の速さ（A と同じ単位。1.8 = ふつう、0 でノーツが止まる、3.6 で 2 倍の速さ）→ 譜面の "bSpeedEvents"
 //   1 つの並びで持つので、線のドラッグ・Ctrl+ドラッグで長さを変える・編集ウィンドウ・BPM 変更の追従は、A も B も同じ処理で動く
+//   レーンごと：lane（左端のレーン 0〜5）と width（レーン数）の範囲のノーツだけに効く。いつもは 0 と 6（全部のレーン）
+//     Ctrl + 左クリックで線を掴むと、ノーツのように左右（レーン）・上下（時刻）に動かせ、◀ ▶ の矢印で幅を変えられる
 struct EditorSpeedEvent{
     int32_t time = 0;
     double target = 1.0;
-    int easing = 1;
+    int easing = 1;     // イージングの番号（Play/SpeedEasing.h：1〜31 = プリセット、100 = 自分で作った曲線）
+    EaseCurve curve;    // easing = 100 のときの曲線（譜面の "easeCurve"）
     int32_t duration = 500;
+    int lane = 0;       // 効くレーンの左端（0〜5）
+    int width = 6;      // 効くレーンの数（1〜6）。6 = 全部のレーン（今まで通り）
     bool isB = false;   // true = B_SpeedEvent
+    bool selected = false;   // 範囲選択で選ばれているか（エディタ専用。JSON には保存しない）
 };
+// 速度イベントがレーン L に効くか（L = −1：全部のレーンに効くものだけ）
+inline bool speedCoversLane(const EditorSpeedEvent& s, int L){
+    if(L < 0) return s.lane <= 0 && s.lane + s.width >= 6;
+    return L >= s.lane && L < s.lane + s.width;
+}
 // 速度イベントの色（線・帯・文字・枠）：A は黄色、B は赤
 inline SDL_Color speedEventColor(bool isB){ return isB ? SDL_Color{255, 80, 80, 255} : SDL_Color{255, 220, 80, 255}; }
 inline const char* speedEventName(bool isB){ return isB ? "B_SPEED" : "A_SPEED"; }
@@ -79,9 +94,10 @@ struct EditorFalseNote{
     int32_t start = 0, end = 1000;   // 出現・消滅する時刻(ms)
     double  x = 0.0;                 // 出現する横の位置（レーン単位。小数も可）
     int     width = 1;               // 幅（レーン数）
-    double  y = 400.0;               // 出現する縦の位置（判定ラインからの高さ px）。posMode = 0 のとき使う
+    double  y = 400.0;               // 出現する縦の位置（判定ラインからの高さ px）。posMode = 0・2 のとき使う
     // 縦の位置の決め方
-    //   0 = px 固定：y の高さに出す
+    //   0 = px 描画：y の高さに出す
+    //   2 = 平面描画：px 描画と同じく y の高さに出すが、レーンを傾けても潰れない（遠近を付けずに描く。Play/FalseNotes.h）
     //   1 = スナップ：「出現の時刻から aheadCount × (1/aheadDiv) 小節先（4 分なら 1 拍）の時刻のノーツ」が、
     //       出現の瞬間にいる高さに出す（スナップの間隔だけ判定ラインから空ける）。そこから流れはしない
     //       （動くのは、ほかと同じく「進む方向・速さ」の分だけ）
@@ -103,12 +119,20 @@ struct EditorFalseNote{
     std::vector<EditorFalseLook> changes;   // 途中で見た目を変える（時刻の順）
 
     bool    selected = false;        // 範囲選択で選ばれているか（エディタ専用。JSON には保存しない）
+    bool    endSelected = false;     // 小さな帯の上の端（消滅の時刻）だけが範囲選択で選ばれているか（エディタ専用）
+                                     //   ふつうのロングの終端と同じく、どれか 1 つのつまみをドラッグすると、全部が同じだけ伸び縮みする
 };
 
 // スナップの配置で選べる「何分」
-inline constexpr int FALSE_PLACE_DIVS[] = {4, 8, 12, 16, 24, 32};
-inline constexpr const char* FALSE_PLACE_DIV_NAMES[] = {"4 分", "8 分", "12 分", "16 分", "24 分", "32 分"};
-inline constexpr int FALSE_PLACE_DIV_COUNT = 6;
+//   ふつうのノーツのスナップ（TOOL の「スナップ（分）」）と同じ並び
+inline constexpr int FALSE_PLACE_DIVS[] = {4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 1920};
+inline constexpr const char* FALSE_PLACE_DIV_NAMES[] = {"4 分", "6 分", "8 分", "12 分", "16 分", "24 分", "32 分", "48 分",
+                                                        "64 分", "96 分", "128 分", "1920 分"};
+inline constexpr int FALSE_PLACE_DIV_COUNT = 12;
+inline constexpr int FALSE_PLACE_COUNT_MAX = 1920 * 64;   // 「何マス」の上限（1920 分でも 64 拍ぶん）
+// スナップの配置は、マイナス（判定ラインより下 ＝ 出現の時刻より前のノーツの位置）にも置ける
+//   何マスの下限は −FALSE_PLACE_COUNT_MAX。配置の図で下へ動かせるのは FALSE_PLACE_NEG_BEATS 拍まで
+inline constexpr float FALSE_PLACE_NEG_BEATS = 16.0f;
 
 // スナップの配置で「何 ms 先のノーツの位置か」（BPM の変化も入れて、出現の時刻から数える）
 inline int32_t falseAheadMs(const EditorFalseNote& f, const TempoMap& tm){
@@ -125,74 +149,75 @@ inline int32_t falseAheadMs(const EditorFalseNote& f, const TempoMap& tm){
 //    プレイヤーのノーツ速度の設定は入れない（ふつうの速さ 1.8 で見る）
 // =====================================================================
 struct EditorScroll{
+    //   A と B は同じ 1 つの速さを変える（Play/BSpeedEvent.h の ScrollMap::buildUnified と同じ決まり）
+    //     速さ = 座標の倍率 a × 速度の倍率 m。A（目標 X）：a → X、m → 1。B（目標 X）：a はそのまま（0 なら 1.8 へ）、m → X ÷ a
     static constexpr double BASE = 1.8;
-    struct ASeg{ double t0, v0, v1, dur; int easing; };
-    struct BSeg{ double t0, m0, m1, dur, s0; int easing; };
-    std::vector<ASeg> a;
-    std::vector<BSeg> b;
+    //   イージングの値・積分は Play/SpeedEasing.h（プレイの ScrollMap と同じ式）
+    struct Seg{ double t0, a0, a1, m0, m1, dur, s0; int easing; EaseCurve curve; };
+    std::vector<Seg> segs;
 
-    static double ease(int e, double u){
-        u = std::clamp(u, 0.0, 1.0);
-        if(e == 1) return u;
-        if(e == 2) return 1.0 - std::pow(1.0 - u, 3.0);
-        if(e == 3) return u * u * u;
-        return 1.0;
+    static double ease(const Seg& s, double u){ return speedease::value(s.easing, &s.curve, u); }
+    static double easeInt(const Seg& s, double u){ return speedease::integral(s.easing, &s.curve, u); }
+    const Seg* find(double t) const{
+        const Seg* s = nullptr;
+        for(const auto& x : segs){ if(x.t0 <= t) s = &x; else break; }
+        return s;
     }
-    static double easeInt(int e, double u){
-        u = std::clamp(u, 0.0, 1.0);
-        if(e == 1) return u * u * 0.5;
-        if(e == 2) return u - (1.0 - std::pow(1.0 - u, 4.0)) * 0.25;
-        if(e == 3) return u * u * u * u * 0.25;
-        return u;
-    }
-    void build(const std::vector<EditorSpeedEvent>& evs){
-        a.clear(); b.clear();
-        std::vector<EditorSpeedEvent> sorted = evs;
+    //   lane：そのレーンに効く速度イベントだけを使う（−1 = 全部のレーンに効くものだけ）
+    void build(const std::vector<EditorSpeedEvent>& evs, int lane = -1){
+        segs.clear();
+        std::vector<EditorSpeedEvent> sorted;
+        for(const auto& ev : evs) if(speedCoversLane(ev, lane)) sorted.push_back(ev);
         std::stable_sort(sorted.begin(), sorted.end(), [](const EditorSpeedEvent& x, const EditorSpeedEvent& y){ return x.time < y.time; });
         for(const auto& ev : sorted){
-            const double t0 = ev.time;
-            const double dur = std::max(0.0, static_cast<double>(ev.duration));
-            const int e = (dur > 0.0 && ev.easing >= 1 && ev.easing <= 3) ? ev.easing : 0;
-            if(ev.isB){
-                BSeg s{t0, multiplierAt(t0), ev.target / BASE, dur, 0.0, e};
-                s.s0 = at(t0);
-                b.push_back(s);
-            }
+            Seg s{};
+            s.t0 = ev.time;
+            s.dur = std::max(0.0, static_cast<double>(ev.duration));
+            s.easing = (s.dur > 0.0 && speedease::usable(ev.easing, &ev.curve)) ? ev.easing : 0;
+            if(s.easing == EASE_CUSTOM) s.curve = ev.curve;
+            s.a0 = speedAt(s.t0);
+            s.m0 = multiplierAt(s.t0);
+            if(!ev.isB){ s.a1 = ev.target; s.m1 = 1.0; }
             else{
-                a.push_back(ASeg{t0, speedAt(t0), ev.target, dur, e});
+                s.a1 = (std::fabs(s.a0) > 1e-6) ? s.a0 : BASE;
+                s.m1 = ev.target / s.a1;
             }
+            s.s0 = at(s.t0);
+            segs.push_back(s);
         }
     }
     double speedAt(double t) const{
-        const ASeg* s = nullptr;
-        for(const auto& x : a){ if(x.t0 <= t) s = &x; else break; }
+        const Seg* s = find(t);
         if(!s) return BASE;
         const double dt = t - s->t0;
-        if(s->easing == 0 || dt >= s->dur) return s->v1;
-        return s->v0 + (s->v1 - s->v0) * ease(s->easing, dt / s->dur);
+        if(s->easing == 0 || dt >= s->dur) return s->a1;
+        return s->a0 + (s->a1 - s->a0) * ease(*s, dt / s->dur);
     }
     double multiplierAt(double t) const{
-        const BSeg* s = nullptr;
-        for(const auto& x : b){ if(x.t0 <= t) s = &x; else break; }
+        const Seg* s = find(t);
         if(!s) return 1.0;
         const double dt = t - s->t0;
         if(s->easing == 0 || dt >= s->dur) return s->m1;
-        return s->m0 + (s->m1 - s->m0) * ease(s->easing, dt / s->dur);
+        return s->m0 + (s->m1 - s->m0) * ease(*s, dt / s->dur);
     }
     double at(double t) const{
-        const BSeg* s = nullptr;
-        for(const auto& x : b){ if(x.t0 <= t) s = &x; else break; }
+        const Seg* s = find(t);
         if(!s) return t;
         const double dt = t - s->t0;
         if(s->easing == 0) return s->s0 + s->m1 * dt;
-        if(dt <= s->dur) return s->s0 + s->m0 * dt + (s->m1 - s->m0) * s->dur * easeInt(s->easing, dt / s->dur);
-        return s->s0 + s->m0 * s->dur + (s->m1 - s->m0) * s->dur * easeInt(s->easing, 1.0) + s->m1 * (dt - s->dur);
+        if(dt <= s->dur) return s->s0 + s->m0 * dt + (s->m1 - s->m0) * s->dur * easeInt(*s, dt / s->dur);
+        return s->s0 + s->m0 * s->dur + (s->m1 - s->m0) * s->dur * easeInt(*s, 1.0) + s->m1 * (dt - s->dur);
     }
     // 時刻 target のノーツが、時刻 t に、判定ラインから何 px 上に見えるか
     double heightAt(double target, double t) const{
         return (at(target) - at(t)) * speedAt(t);
     }
 };
+
+// false ノーツの速度を決めるレーン（左端のレーン。小数の位置は切り捨て）
+inline int falseSpeedLane(const EditorFalseNote& f){
+    return std::clamp(static_cast<int>(std::floor(f.x + 1e-6)), 0, 5);
+}
 
 // ロングの形の長さ(ms)：出現の時刻から longCount × (1/longDiv) 小節（BPM の変化も入れる）
 inline int32_t falseLongMs(const EditorFalseNote& f, const TempoMap& tm){
@@ -252,6 +277,7 @@ struct ChartMeta{
     double offsetMs = 0.0;
     double previewStartMs = 0.0;   // 選曲画面の試聴を始める位置（曲ファイル上の ms。JSON の "previewStart"）
     std::vector<std::string> genres;   // ジャンル（SongGenre.h の名前。何個でも。JSON の "genres"）
+    long long price = -1;              // SHOP でこの曲を 1 曲買うときの値段（Cube。JSON の "price"）。-1 = 決めない（shop.json の値段）
 };
 
 //JSON保存・読込
@@ -265,6 +291,7 @@ inline std::string buildChartText(const ChartMeta& meta, const std::vector<Edito
     j["offset"] = meta.offsetMs;
     j["previewStart"] = meta.previewStartMs;
     j["genres"] = normalizeSongGenres(meta.genres);   // ジャンル（一覧の順にそろえて書く）
+    if(meta.price >= 0) j["price"] = meta.price;      // SHOP の値段（決めたときだけ書く）
 
     json diffArr = json::array();
     for(const auto& d : difficulties){
@@ -298,7 +325,12 @@ inline std::string buildChartText(const ChartMeta& meta, const std::vector<Edito
             item["time"] = s.time;
             item["target"] = s.target;
             item["easing"] = s.easing;
+            if(s.easing == EASE_CUSTOM) item["easeCurve"] = speedease::toJson(s.curve);   // 自分で作った曲線
             item["duration"] = s.duration;
+            if(s.lane != 0 || s.width != 6){   // 全部のレーンのとき（いつも）は書かない（前の譜面と同じ形のまま）
+                item["lane"] = s.lane;
+                item["width"] = s.width;
+            }
             (s.isB ? bSpeedArr : speedArr).push_back(item);
         }
         dj["speedEvents"] = speedArr;
@@ -320,12 +352,15 @@ inline std::string buildChartText(const ChartMeta& meta, const std::vector<Edito
                     for(const auto& b : d.bpmEvents) pts.push_back({static_cast<double>(b.time), b.bpm});
                     const TempoMap tm = makeTempoMap(d.bpm, pts);
                     EditorScroll sc;
-                    sc.build(d.speedEvents);
+                    sc.build(d.speedEvents, falseSpeedLane(f));   // その false ノーツのレーンに効く速度イベントで
                     item["posMode"] = 1;
                     item["aheadDiv"] = f.aheadDiv;
                     item["aheadCount"] = f.aheadCount;
                     item["aheadMs"] = falseAheadMs(f, tm);
                     item["aheadPx"] = falseBaseHeight(f, f.start, tm, sc);
+                }
+                else if(f.posMode == 2){
+                    item["posMode"] = 2;   // 平面描画（高さは px 描画と同じく y）
                 }
                 item["dir"] = f.dirDeg;
                 item["speed"] = f.speed;
@@ -340,7 +375,7 @@ inline std::string buildChartText(const ChartMeta& meta, const std::vector<Edito
                     for(const auto& b : d.bpmEvents) pts.push_back({static_cast<double>(b.time), b.bpm});
                     const TempoMap tm = makeTempoMap(d.bpm, pts);
                     EditorScroll sc;
-                    sc.build(d.speedEvents);
+                    sc.build(d.speedEvents, falseSpeedLane(f));   // その false ノーツのレーンに効く速度イベントで
                     item["longDiv"] = f.longDiv;
                     item["longCount"] = f.longCount;
                     item["longMs"] = falseLongMs(f, tm);
@@ -429,8 +464,17 @@ inline EditorDifficulty parseOneDifficulty(const json& src){
             s.time = item.value("time", 0);
             s.target = item.value("target", 1.0);
             s.easing = item.value("easing", 1);
+            if(s.easing == EASE_CUSTOM){
+                // 自分で作った曲線。読めなければ直線にする
+                if(!item.contains("easeCurve") || !speedease::fromJson(item.at("easeCurve"), s.curve)){
+                    s.easing = 1;
+                    s.curve = EaseCurve{};
+                }
+            }
             s.duration = item.value("duration", 500);
             s.isB = (std::string(key) == "bSpeedEvents");
+            s.lane = std::clamp(item.value("lane", 0), 0, 5);
+            s.width = std::clamp(item.value("width", 6), 1, 6 - s.lane);
             d.speedEvents.push_back(s);
         }
     }
@@ -446,9 +490,9 @@ inline EditorDifficulty parseOneDifficulty(const json& src){
             f.x           = it.value("x", 0.0);
             f.width       = std::clamp(it.value("width", 1), 1, 6);
             f.y           = it.value("y", 400.0);
-            f.posMode     = it.value("posMode", 0);
+            f.posMode     = std::clamp(it.value("posMode", 0), 0, 2);
             f.aheadDiv    = std::max(1, it.value("aheadDiv", 16));
-            f.aheadCount  = std::max(0, it.value("aheadCount", 4));
+            f.aheadCount  = std::clamp(it.value("aheadCount", 4), -FALSE_PLACE_COUNT_MAX, FALSE_PLACE_COUNT_MAX);
             f.dirDeg      = it.value("dir", 180.0);
             f.speed       = it.value("speed", 0.0);
             f.appear      = it.value("appear", 0);
@@ -511,6 +555,7 @@ inline bool loadChartForEdit(const std::string & path, ChartMeta& meta, std::vec
     meta.composer = j.value("composer", std::string("Unknown"));
     meta.offsetMs = j.value("offset", 0.0);
     meta.previewStartMs = j.value("previewStart", 0.0);
+    meta.price = (j.contains("price") && j["price"].is_number()) ? std::max<long long>(0, j["price"].get<long long>()) : -1;
     meta.genres.clear();
     if(j.contains("genres") && j.at("genres").is_array()){
         for(const auto& g : j.at("genres")){
@@ -1065,7 +1110,10 @@ inline void drawGearIcon(ImDrawList* dl, ImVec2 c, float rOut, ImU32 col, ImU32 
 }
 
 // ブループリントの中身を小さな図にする（6 レーン、下が先頭のノーツ、上に行くほど後のノーツ）
-inline void drawBlueprintPreview(ImDrawList* dl, ImVec2 p0, ImVec2 p1, const std::vector<EditorNote>& notes, int32_t lengthMs){
+//   speedEvents：一緒にコピーした A_SPEED・B_SPEED（横の線と、適用時間の薄い帯。A は黄色、B は赤）
+inline void drawBlueprintPreview(ImDrawList* dl, ImVec2 p0, ImVec2 p1, const std::vector<EditorNote>& notes, int32_t lengthMs,
+                                 const std::vector<EditorSpeedEvent>& speedEvents = {},
+                                 const std::vector<EditorFalseNote>& falseNotes = {}){
     dl->AddRectFilled(p0, p1, IM_COL32(10, 25, 55, 255));
     const float w = p1.x - p0.x, h = p1.y - p0.y;
     const float laneW = w / 6.0f;
@@ -1074,6 +1122,23 @@ inline void drawBlueprintPreview(ImDrawList* dl, ImVec2 p0, ImVec2 p1, const std
     }
     const float span = static_cast<float>(std::max<int32_t>(1, lengthMs));
     auto yAt = [&](int32_t t){ return p1.y - 3.0f - (h - 6.0f) * (static_cast<float>(t) / span); };
+    for(const auto& s : speedEvents){
+        const SDL_Color c = speedEventColor(s.isB);
+        const float y = yAt(s.time);
+        const float ye = std::max(p0.y, yAt(s.time + s.duration));
+        dl->AddRectFilled(ImVec2(p0.x + 1.0f, ye), ImVec2(p1.x - 1.0f, y), toImU32(c, 40));
+        dl->AddLine(ImVec2(p0.x + 1.0f, y), ImVec2(p1.x - 1.0f, y), toImU32(c, 230), 2.0f);
+    }
+    //   false ノーツ：出現〜消滅を、横の位置・幅の所にピンクの薄い帯で（下の端 = 出現）
+    for(const auto& f : falseNotes){
+        const float x0 = std::clamp(p0.x + laneW * static_cast<float>(f.x) + 1.0f, p0.x, p1.x);
+        const float x1 = std::clamp(p0.x + laneW * static_cast<float>(f.x + f.width) - 1.0f, p0.x, p1.x);
+        if(x1 <= x0) continue;
+        const float y  = yAt(f.start);
+        const float ye = std::max(p0.y, yAt(f.end));
+        dl->AddRectFilled(ImVec2(x0, ye), ImVec2(x1, y), IM_COL32(255, 120, 200, 45));
+        dl->AddRectFilled(ImVec2(x0, y - 1.5f), ImVec2(x1, y + 1.5f), IM_COL32(255, 120, 200, 255));
+    }
     for(const auto& n : notes){
         const SDL_Color c = noteColor(n.noteTypeInt);
         const float x0 = p0.x + laneW * n.lane + 1.0f;
@@ -1143,78 +1208,266 @@ inline bool paletteButton(int index, bool selected){
     return clicked;
 }
 
+// 範囲選択で「ノーツの種類を変える」ときの小さなパレット（5 マスを横に並べる）。押したマスの番号、押さなければ −1
+//   idPrefix：同じ画面に 2 つ出すときに区別する名前
+inline int paletteMiniRow(const char* idPrefix){
+    int picked = -1;
+    const float w = 54.0f, h = 50.0f;
+    for(int i = 0; i < PALETTE_COUNT; i++){
+        if(i > 0) ImGui::SameLine(0.0f, 4.0f);
+        ImGui::PushID(idPrefix);
+        ImGui::PushID(i);
+        const bool clicked = ImGui::InvisibleButton("##mini", ImVec2(w, h));
+        const bool hovered = ImGui::IsItemHovered();
+        const ImVec2 p0 = ImGui::GetItemRectMin(), p1 = ImGui::GetItemRectMax();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(p0, p1, hovered ? IM_COL32(45, 45, 80, 220) : IM_COL32(28, 28, 44, 220));
+        dl->AddRect(p0, p1, hovered ? COL_ACCENT : IM_COL32(110, 110, 150, 255));
+        drawNoteIcon(dl, ImVec2(p0.x + 4.0f, p0.y + 4.0f), ImVec2(p1.x - 4.0f, p1.y - 4.0f), PALETTE[i].type, PALETTE[i].isLong);
+        if(hovered) ImGui::SetTooltip("%s%s に変える", PALETTE[i].name, PALETTE[i].isLong ? " ロング" : "");
+        if(clicked) picked = i;
+        ImGui::PopID();
+        ImGui::PopID();
+    }
+    return picked;
+}
+
 // =====================================================================
-//  イージングの選び方（カード）
+//  イージングの画面（EASING）：プリセットから選ぶ・点で自分で作る・譜面のプレビュー
 //
-//  ■ 見た目
-//    イージングの欄は、今のイージングの名前と小さなグラフが付いたボタンになる。
-//    クリックすると、その横にウィンドウが開き、イージングの種類ごとのカードが並ぶ。
-//    カードの中では、グラフの上を点が動き、その下でノーツが「そのイージングの動き方」で左から右へ進む
-//    （1.8 秒ごとにくり返す）。見て選べるので、名前を覚えていなくても違いが分かる。カードをクリックで決定。
+//  ■ 欄（ボタン）
+//    A_SPEED・B_SPEED のイージングの欄は、今のイージングの名前と小さなグラフが付いたボタン。
+//    クリックすると、その横に EASING のウィンドウが開く（選んだ・作った形は、その場でイベントに入る）
+//
+//  ■ ウィンドウの中（左から）
+//    ① プリセット：今までの 3 つ（Straight・easeOutCubic・easeInCubic）と、増やした 28 個（Play/SpeedEasing.h）、
+//       それと「マイプリセット」（自分で名前を付けて保存した曲線）をカードで並べる。カードの上を点が動く。
+//       クリックで選ぶ。マイプリセットは右クリックで消す
+//    ② 自分で作る：グラフの点をドラッグして形を作る（easing = 100。点は譜面の "easeCurve" に入る）
+//         ・ダブルクリック：点を足す　・ドラッグ：動かす（Shift を押しながら：0.05 ごとにそろえる）　・右クリック：消す
+//         ・選んだ点は「角」にできる（その点の両側がまっすぐな線になる。段々・途中で止まる形を作れる）
+//         ・最初の点 (0, 0) と最後の点 (1, 1) は動かせない（イベントの終わりで、必ず目標の速さになる）
+//         ・プリセットを選んでいるときにグラフを触ると、そのプリセットの形の点から作り始める
+//       名前を付けて「マイプリセットに保存」すると config/easing_presets.json に入り、ほかの譜面でも使える
+//    ③ プレビュー：このイベントの少し前（EASE_PREVIEW_PRE_MS）から、変化が終わった少し後（EASE_PREVIEW_POST_MS）までを、
+//       小さなレーンで、譜面のノーツが今のイージングで流れるとおりにくり返し見せる（音なし）
+//       ノーツの高さは EditorScroll（プレイの ScrollMap と同じ式）で出すので、プレイと同じ動きになる
 //
 //  ■ ウィンドウの出方（選曲画面の Cube のウィンドウ＝QuarryReveal.h と同じ流れ）
 //    ① 光の線：クリックしたイージングの欄から、ウィンドウの一番近い角へ光の線が伸びる   （EASE_BEAM_MS）
 //    ② 枠（縦）：その角から縦の辺が伸びる                                              （EASE_VERT_MS）
 //    ③ 枠（横）：横へ広がってウィンドウの大きさの枠になる。中には薄い斜線              （EASE_HORZ_MS）
-//    ④ 生成：上の端から下へ中身ができる。先頭に横の光の線、そのすぐ上はグリッチ       （EASE_BUILD_MS）
-//    エディタで何度も開くので、選曲画面より少し速くしてある
-//    ※ ImGui のポップアップを開き、背景も中身も全部、自分で ImDrawList に描く（クリックは見えないボタンで受ける）
+//    ④ 生成：上の端から下へ背景ができる。先頭に横の光の線、そのすぐ上はグリッチ       （EASE_BUILD_MS）
+//    ⑤ 中身（ボタン・グラフ・プレビュー）が EASE_FADE_MS かけて濃くなる
 // =====================================================================
 inline constexpr double EASE_BEAM_MS  = 80.0;
 inline constexpr double EASE_VERT_MS  = 70.0;
 inline constexpr double EASE_HORZ_MS  = 90.0;
 inline constexpr double EASE_BUILD_MS = 220.0;
-inline constexpr double EASE_LOOP_MS  = 1800.0;   // カードの動きの 1 回の長さ（始め・終わりで少し止まる）
-inline constexpr float  EASE_CARD_W   = 176.0f;
-inline constexpr float  EASE_CARD_H   = 200.0f;
-
-struct EasingInfo{ const char* name; const char* desc; };
-inline constexpr EasingInfo EASINGS[] = {
-    {"Straight",     "一定の速さで変わる"},
-    {"easeOutCubic", "はじめ速く、だんだんゆっくり"},
-    {"easeInCubic",  "はじめゆっくり、だんだん速く"},
-};
-inline constexpr int EASING_COUNT = 3;   // イージングの番号は 1 〜 3（EASINGS[番号 − 1]）
-
-inline float easeValue(int easing, float t){
-    t = std::clamp(t, 0.0f, 1.0f);
-    if(easing == 2) return 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
-    if(easing == 3) return t * t * t;
-    return t;
-}
+inline constexpr double EASE_FADE_MS  = 120.0;
+inline constexpr double EASE_LOOP_MS  = 1800.0;   // カードの点の動きの 1 回の長さ（始め・終わりで少し止まる）
+inline constexpr float  EASE_WIN_W    = 1240.0f;  // ウィンドウの大きさ
+inline constexpr float  EASE_WIN_H    = 640.0f;
+inline constexpr float  EASE_LIST_W   = 440.0f;   // ① プリセットの欄の幅
+inline constexpr float  EASE_EDIT_W   = 470.0f;   // ② 自分で作る欄の幅（③ プレビューは残り）
+inline constexpr float  EASE_CARD_H   = 92.0f;    // カードの高さ（幅は 3 つ並ぶように決める）
+inline constexpr float  EASE_CANVAS_H = 300.0f;   // ② のグラフの高さ
+inline constexpr float  EASE_YMIN     = -0.5f;    // ② のグラフの縦の範囲（行き過ぎ・逆へ戻る形も作れるように）
+inline constexpr float  EASE_YMAX     = 1.5f;
+inline constexpr float  EASE_PICK_PX  = 9.0f;     // 点をつかめる距離(px)
+inline constexpr double EASE_PREVIEW_PRE_MS  = 1000.0;   // ③ イベントの何 ms 前から見せるか
+inline constexpr double EASE_PREVIEW_POST_MS = 1500.0;   // ③ 変化が終わってから何 ms 後まで見せるか
+inline constexpr double EASE_PREVIEW_AHEAD_MS = 30000.0; // ③ これより先のノーツは調べない（画面の外）
+inline constexpr const char* EASE_USER_PRESET_PATH = "config/easing_presets.json";
 
 inline float easeHash01(uint32_t x){
     x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16;
     return (x & 0xFFFFFF) / static_cast<float>(0x1000000);
 }
 
-// グラフ（p0〜p1 の四角）にイージングの曲線を描く。dotT >= 0 なら、その位置に点
-inline void drawEaseGraph(ImDrawList* dl, ImVec2 p0, ImVec2 p1, int easing, ImU32 col, float thick, float dotT = -1.0f){
-    const int N = 32;
-    ImVec2 pts[N + 1];
-    for(int i = 0; i <= N; i++){
-        const float t = static_cast<float>(i) / N;
-        pts[i] = ImVec2(p0.x + (p1.x - p0.x) * t, p1.y - (p1.y - p0.y) * easeValue(easing, t));
-    }
-    dl->AddPolyline(pts, N + 1, col, 0, thick);
-    if(dotT >= 0.0f){
-        const ImVec2 d(p0.x + (p1.x - p0.x) * dotT, p1.y - (p1.y - p0.y) * easeValue(easing, dotT));
-        dl->AddLine(ImVec2(d.x, p0.y), ImVec2(d.x, p1.y), IM_COL32(255, 255, 255, 50), 1.0f);   // 今の時間の縦線
-        dl->AddCircleFilled(d, 5.0f, IM_COL32(255, 255, 255, 255));
-        dl->AddCircle(d, 8.0f, IM_COL32(0, 200, 255, 160), 0, 2.0f);
+inline float easeValue(int easing, const EaseCurve* curve, float t){
+    return static_cast<float>(speedease::value(easing, curve, t));
+}
+
+// イージングの名前（欄・ウィンドウの見出しに出す）
+inline std::string easeName(int easing){
+    if(easing == EASE_CUSTOM) return "Custom";
+    if(const EasePresetInfo* p = easePresetInfo(easing)) return p->name;
+    return "Instant";
+}
+
+// 曲線の縦の範囲（0〜1 と、はみ出す所を入れる）
+inline void easeRange(int easing, const EaseCurve* curve, float& ymin, float& ymax){
+    ymin = 0.0f; ymax = 1.0f;
+    for(int i = 0; i <= 48; i++){
+        const float v = easeValue(easing, curve, i / 48.0f);
+        ymin = std::min(ymin, v);
+        ymax = std::max(ymax, v);
     }
 }
 
-// イージングの欄。押すとカードのウィンドウが開く。選び直したら true
+// グラフ（p0〜p1 の四角）にイージングの曲線を描く。縦は ymin〜ymax。dotT >= 0 なら、その位置に点
+inline void drawEaseGraph(ImDrawList* dl, ImVec2 p0, ImVec2 p1, int easing, const EaseCurve* curve, ImU32 col, float thick,
+                          float dotT = -1.0f, float ymin = 0.0f, float ymax = 1.0f){
+    const int N = 96;
+    ImVec2 pts[N + 1];
+    const float span = std::max(1e-4f, ymax - ymin);
+    auto mapY = [&](float v){ return p1.y - (p1.y - p0.y) * (v - ymin) / span; };
+    for(int i = 0; i <= N; i++){
+        const float t = static_cast<float>(i) / N;
+        pts[i] = ImVec2(p0.x + (p1.x - p0.x) * t, mapY(easeValue(easing, curve, t)));
+    }
+    dl->AddPolyline(pts, N + 1, col, 0, thick);
+    if(dotT >= 0.0f){
+        const ImVec2 d(p0.x + (p1.x - p0.x) * dotT, mapY(easeValue(easing, curve, dotT)));
+        dl->AddLine(ImVec2(d.x, p0.y), ImVec2(d.x, p1.y), IM_COL32(255, 255, 255, 50), 1.0f);   // 今の時間の縦線
+        dl->AddCircleFilled(d, 4.0f, IM_COL32(255, 255, 255, 255));
+        dl->AddCircle(d, 7.0f, IM_COL32(0, 200, 255, 160), 0, 2.0f);
+    }
+}
+
+// ----- マイプリセット（config/easing_presets.json）-----
+//   [{"name": "名前", "points": [[x, y, 角], ...]}, ...]
+struct UserEasePreset{ std::string name; EaseCurve curve; };
+
+inline std::vector<UserEasePreset>& userEasePresets(){
+    static std::vector<UserEasePreset> list;
+    static bool loaded = false;
+    if(!loaded){
+        loaded = true;
+        std::ifstream in(EASE_USER_PRESET_PATH);
+        if(in.is_open()){
+            try{
+                json j;
+                in >> j;
+                if(j.is_array()){
+                    for(const auto& item : j){
+                        UserEasePreset p;
+                        p.name = item.value("name", std::string("preset"));
+                        if(item.contains("points") && speedease::fromJson(item.at("points"), p.curve)) list.push_back(p);
+                    }
+                }
+            }
+            catch(const json::exception&){}
+        }
+    }
+    return list;
+}
+
+inline void saveUserEasePresets(){
+    std::error_code ec;
+    std::filesystem::create_directories("config", ec);
+    json j = json::array();
+    for(const auto& p : userEasePresets()){
+        json item;
+        item["name"] = p.name;
+        item["points"] = speedease::toJson(p.curve);
+        j.push_back(item);
+    }
+    std::ofstream out(EASE_USER_PRESET_PATH);
+    if(out.is_open()) out << j.dump(2);
+}
+
+// ----- ③ プレビュー -----
+//   notes・events：今の難易度のノーツと速度イベント。selfIndex：今触っているイベントの番号（−1 = まだ足していない新しいイベント）
+//   self：今触っているイベント（時刻・目標・時間・A か B か・レーン。イージングはウィンドウで選んでいるものに置きかえる）
+struct EasePreview{
+    const std::vector<EditorNote>*       notes  = nullptr;
+    const std::vector<EditorSpeedEvent>* events = nullptr;
+    int              selfIndex = -1;
+    EditorSpeedEvent self;
+};
+
+// プレビューのレーン（p0 から size の四角）を、時刻 t の様子で描く
+inline void drawEasePreviewLanes(ImDrawList* dl, ImVec2 p0, ImVec2 size, const EasePreview& pv, int easing, const EaseCurve& curve, double t){
+    // 今のイージングにしたイベントで、レーンごとの流れ方を作る（プレイと同じく、レーンごとに効くイベントだけ）
+    std::vector<EditorSpeedEvent> evs = pv.events ? *pv.events : std::vector<EditorSpeedEvent>{};
+    EditorSpeedEvent self = pv.self;
+    self.easing = easing;
+    self.curve = curve;
+    if(pv.selfIndex >= 0 && pv.selfIndex < static_cast<int>(evs.size())) evs[pv.selfIndex] = self;
+    else evs.push_back(self);
+    EditorScroll sc[6];
+    for(int L = 0; L < 6; L++) sc[L].build(evs, L);
+
+    const ImVec2 p1(p0.x + size.x, p0.y + size.y);
+    const float laneW  = size.x / 6.0f;
+    const float judgeY = p1.y - 26.0f;
+    const float k      = (judgeY - p0.y) / 810.0f;   // プレイの 1px（判定ラインから上の端まで 810px）→ プレビューの何 px か
+    const float noteH  = std::max(4.0f, 30.0f * k);
+
+    dl->PushClipRect(p0, p1, true);
+    dl->AddRectFilled(p0, p1, IM_COL32(8, 8, 16, 255));
+    // このイベントが効くレーン：変化している間は濃く
+    const SDL_Color ec = speedEventColor(self.isB);
+    const bool during = (t >= self.time && t <= self.time + std::max(0, self.duration));
+    {
+        const float x0 = p0.x + laneW * self.lane, x1 = p0.x + laneW * (self.lane + self.width);
+        dl->AddRectFilled(ImVec2(x0, p0.y), ImVec2(x1, judgeY), IM_COL32(ec.r, ec.g, ec.b, during ? 38 : 12));
+    }
+    for(int L = 1; L < 6; L++){
+        dl->AddLine(ImVec2(p0.x + laneW * L, p0.y), ImVec2(p0.x + laneW * L, p1.y), IM_COL32(60, 60, 90, 255), 1.0f);
+    }
+    // イベントの始まり・終わりの線（ノーツと同じく流れてくる）
+    for(int L = self.lane; L < self.lane + self.width && L < 6; L++){
+        const float x0 = p0.x + laneW * L, x1 = x0 + laneW;
+        const float yS = judgeY - static_cast<float>(sc[L].heightAt(self.time, t)) * k;
+        const float yE = judgeY - static_cast<float>(sc[L].heightAt(self.time + std::max(0, self.duration), t)) * k;
+        if(yS >= p0.y && yS <= judgeY) dl->AddLine(ImVec2(x0, yS), ImVec2(x1, yS), IM_COL32(ec.r, ec.g, ec.b, 220), 2.0f);
+        if(self.duration > 0 && yE >= p0.y && yE <= judgeY){
+            for(float x = x0; x < x1; x += 8.0f) dl->AddLine(ImVec2(x, yE), ImVec2(std::min(x1, x + 4.0f), yE), IM_COL32(ec.r, ec.g, ec.b, 160), 1.5f);
+        }
+    }
+    // ノーツ
+    if(pv.notes){
+        for(const auto& n : *pv.notes){
+            if(n.time + std::max(0, n.duration) < t - 50.0) continue;          // もう通り過ぎた
+            if(n.time > t + EASE_PREVIEW_AHEAD_MS) continue;                    // ずっと先（画面の外）
+            const int L = std::clamp(n.lane, 0, 5);
+            const int W = std::clamp(n.width, 1, 6 - L);
+            const float x0 = p0.x + laneW * L + 2.0f, x1 = p0.x + laneW * (L + W) - 2.0f;
+            const SDL_Color c = noteColor(n.noteTypeInt);
+            if(n.duration > 0){
+                const float yH = (n.time <= t) ? judgeY : judgeY - static_cast<float>(sc[L].heightAt(n.time, t)) * k;
+                const float yT = judgeY - static_cast<float>(sc[L].heightAt(n.time + n.duration, t)) * k;
+                const float top = std::max(p0.y - 4.0f, std::min(yH, yT)), bot = std::min(judgeY, std::max(yH, yT));
+                if(bot > top) dl->AddRectFilled(ImVec2(x0 + laneW * 0.15f, top), ImVec2(x1 - laneW * 0.15f, bot), IM_COL32(c.r, c.g, c.b, 90));
+                if(n.time > t && yH >= p0.y - noteH && yH <= judgeY + noteH){
+                    dl->AddRectFilled(ImVec2(x0, yH - noteH * 0.5f), ImVec2(x1, yH + noteH * 0.5f), IM_COL32(c.r, c.g, c.b, 255), 2.0f);
+                }
+                continue;
+            }
+            if(n.time < t) continue;
+            const float y = judgeY - static_cast<float>(sc[L].heightAt(n.time, t)) * k;
+            if(y < p0.y - noteH || y > judgeY + noteH) continue;
+            dl->AddRectFilled(ImVec2(x0, y - noteH * 0.5f), ImVec2(x1, y + noteH * 0.5f), IM_COL32(c.r, c.g, c.b, 255), 2.0f);
+        }
+    }
+    // 判定ライン
+    dl->AddRectFilled(ImVec2(p0.x, judgeY - 1.5f), ImVec2(p1.x, judgeY + 1.5f), IM_COL32(0, 220, 255, 255));
+    dl->PopClipRect();
+    dl->AddRect(p0, p1, IM_COL32(80, 80, 110, 255), 0.0f, 0, 1.0f);
+}
+
+// イージングの欄。押すと EASING のウィンドウが開く。選び直した・形を変えたら true
 //   label：右に出す名前（"イージング##ctxA" のように ## 以降で区別する）
-inline bool easingPicker(const char* label, int& easing){
-    struct OpenState{ double openTime = 0.0; ImVec2 origin; };
+//   curve：easing = 100（自分で作った曲線）のときの点（ウィンドウで作る）
+//   preview：譜面のプレビューに使う（nullptr ならプレビューは出さない）
+inline bool easingPicker(const char* label, int& easing, EaseCurve& curve, const EasePreview* preview = nullptr){
+    struct OpenState{
+        double openTime = 0.0;
+        ImVec2 origin;
+        int    selPt = -1;          // ② で選んでいる点
+        bool   dragging = false;    // ② で点をドラッグしている
+        char   name[64] = {};       // ② マイプリセットの名前
+        double pvStart = 0.0;       // ③ プレビューを始めた時刻
+        bool   scrollToSel = false; // ① 開いた最初に、選んでいるカードが見える所までスクロールする
+    };
     static std::unordered_map<ImGuiID, OpenState> states;
 
     bool changed = false;
     ImGui::PushID(label);
     const ImGuiID key = ImGui::GetID("##easepick");
-    const int cur = std::clamp(easing, 1, EASING_COUNT);
 
     // ----- 欄（ボタン）：小さなグラフ ＋ 名前 -----
     const float w = ImGui::CalcItemWidth();
@@ -1222,8 +1475,13 @@ inline bool easingPicker(const char* label, int& easing){
     const ImVec2 b0 = ImGui::GetCursorScreenPos();
     if(ImGui::InvisibleButton("##easefield", ImVec2(w, h))){
         ImGui::OpenPopup("##easepick");
-        states[key].openTime = ImGui::GetTime();
-        states[key].origin = ImVec2(b0.x + w, b0.y + h * 0.5f);
+        OpenState& os = states[key];
+        os.openTime = ImGui::GetTime();
+        os.origin = ImVec2(b0.x + w, b0.y + h * 0.5f);
+        os.selPt = -1;
+        os.dragging = false;
+        os.pvStart = ImGui::GetTime();
+        os.scrollToSel = true;
     }
     const bool hov = ImGui::IsItemHovered();
     {
@@ -1232,9 +1490,14 @@ inline bool easingPicker(const char* label, int& easing){
         dl->AddRectFilled(b0, b1, hov ? IM_COL32(45, 45, 80, 255) : IM_COL32(30, 30, 50, 255), 3.0f);
         dl->AddRect(b0, b1, hov ? COL_ACCENT : IM_COL32(110, 110, 150, 255), 3.0f, 0, 1.0f);
         const float g = h - 8.0f;
-        drawEaseGraph(dl, ImVec2(b0.x + 6.0f, b0.y + 4.0f), ImVec2(b0.x + 6.0f + g * 1.4f, b0.y + 4.0f + g), cur, COL_ACCENT, 1.5f);
-        char buf[48];
-        std::snprintf(buf, sizeof(buf), "%s(%d)", EASINGS[cur - 1].name, cur);
+        const ImVec2 g0(b0.x + 6.0f, b0.y + 4.0f), g1(b0.x + 6.0f + g * 1.4f, b0.y + 4.0f + g);
+        float ymin, ymax;
+        easeRange(easing, &curve, ymin, ymax);
+        dl->PushClipRect(g0, g1, true);
+        drawEaseGraph(dl, g0, g1, easing, &curve, COL_ACCENT, 1.5f, -1.0f, ymin, ymax);
+        dl->PopClipRect();
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%s(%d)", easeName(easing).c_str(), easing);
         dl->AddText(ImVec2(b0.x + 14.0f + g * 1.4f, b0.y + (h - ImGui::GetTextLineHeight()) * 0.5f), IM_COL32(230, 230, 240, 255), buf);
     }
     // 右の名前（## より前だけ）
@@ -1247,17 +1510,17 @@ inline bool easingPicker(const char* label, int& easing){
         }
     }
 
-    // ----- カードのウィンドウ -----
+    // ----- EASING のウィンドウ -----
     const ImVec2 pad(18.0f, 16.0f);
     const float titleH = 30.0f;
-    const ImVec2 winSize(pad.x * 2.0f + EASE_CARD_W * EASING_COUNT + 12.0f * (EASING_COUNT - 1),
-                         pad.y * 2.0f + titleH + EASE_CARD_H);
-    const OpenState st = states[key];
+    const ImVec2 winSize(EASE_WIN_W, EASE_WIN_H);
+    OpenState& st = states[key];
     {
         // 欄の右に出す（画面からはみ出すなら左・上にずらす）
         const ImVec2 disp = ImGui::GetIO().DisplaySize;
         ImVec2 pos(st.origin.x + 40.0f, st.origin.y - winSize.y * 0.5f);
-        if(pos.x + winSize.x > disp.x - 8.0f) pos.x = std::max(8.0f, st.origin.x - w - 40.0f - winSize.x);
+        if(pos.x + winSize.x > disp.x - 8.0f) pos.x = st.origin.x - w - 40.0f - winSize.x;
+        pos.x = std::clamp(pos.x, 8.0f, std::max(8.0f, disp.x - winSize.x - 8.0f));
         pos.y = std::clamp(pos.y, 8.0f, std::max(8.0f, disp.y - winSize.y - 8.0f));
         ImGui::SetNextWindowPos(pos, ImGuiCond_Always);
         ImGui::SetNextWindowSize(winSize, ImGuiCond_Always);
@@ -1270,141 +1533,422 @@ inline bool easingPicker(const char* label, int& easing){
         const ImVec2 wp = ImGui::GetWindowPos();
         const ImVec2 ws = ImGui::GetWindowSize();
         const float L = wp.x, T = wp.y, R = wp.x + ws.x, B = wp.y + ws.y;
-
-        // ----- 中身の並び：見えないボタン（カード）を横に並べる -----
-        ImGui::Dummy(ImVec2(0.0f, titleH - ImGui::GetStyle().ItemSpacing.y));
-        ImVec2 cardPos[EASING_COUNT];
-        bool   cardHov[EASING_COUNT] = {};
-        for(int i = 0; i < EASING_COUNT; i++){
-            if(i > 0) ImGui::SameLine(0.0f, 12.0f);
-            cardPos[i] = ImGui::GetCursorScreenPos();
-            ImGui::PushID(i);
-            if(ImGui::InvisibleButton("##card", ImVec2(EASE_CARD_W, EASE_CARD_H))){
-                easing = i + 1;
-                changed = true;
-                ImGui::CloseCurrentPopup();
-            }
-            cardHov[i] = ImGui::IsItemHovered();
-            ImGui::PopID();
-        }
-
-        ImDrawList* fg = ImGui::GetForegroundDrawList();   // 光の線はウィンドウの外にも出るので、一番手前に描く
-        ImDrawList* dl = ImGui::GetWindowDrawList();
-        dl->PushClipRectFullScreen();
-
-        // 欄に一番近い角
-        const float cx = (std::fabs(st.origin.x - L) <= std::fabs(st.origin.x - R)) ? L : R;
-        const float cy = (std::fabs(st.origin.y - T) <= std::fabs(st.origin.y - B)) ? T : B;
-        const float ox = (cx == L) ? R : L;
-        const float oy = (cy == T) ? B : T;
         const double t1 = EASE_BEAM_MS, t2 = t1 + EASE_VERT_MS, t3 = t2 + EASE_HORZ_MS, t4 = t3 + EASE_BUILD_MS;
-        auto ease3 = [](double t){ t = std::clamp(t, 0.0, 1.0); return static_cast<float>(1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)); };
-        const ImU32 lineCol = IM_COL32(200, 250, 255, 210);
 
-        // ① 光の線（伸びきったら、枠ができる間にだんだん消える）
-        if(ms < t3){
-            const float e = ease3(ms / t1);
-            const float fade = (ms < t1) ? 1.0f : static_cast<float>(1.0 - (ms - t1) / (t3 - t1));
-            const ImVec2 tip(st.origin.x + (cx - st.origin.x) * e, st.origin.y + (cy - st.origin.y) * e);
-            fg->AddLine(st.origin, tip, IM_COL32(200, 250, 255, static_cast<int>(210 * fade)), 2.0f);
-            if(ms < t1) fg->AddRectFilled(ImVec2(tip.x - 3.0f, tip.y - 3.0f), ImVec2(tip.x + 3.0f, tip.y + 3.0f), IM_COL32(255, 255, 255, 220));
-        }
+        // ===== 背景と出方（中身より先に描く。中身は上に重なる）=====
+        {
+            ImDrawList* fg = ImGui::GetForegroundDrawList();   // 光の線はウィンドウの外にも出るので、一番手前に描く
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->PushClipRectFullScreen();
+            // 欄に一番近い角
+            const float cx = (std::fabs(st.origin.x - L) <= std::fabs(st.origin.x - R)) ? L : R;
+            const float cy = (std::fabs(st.origin.y - T) <= std::fabs(st.origin.y - B)) ? T : B;
+            const float ox = (cx == L) ? R : L;
+            const float oy = (cy == T) ? B : T;
+            auto ease3 = [](double t){ t = std::clamp(t, 0.0, 1.0); return static_cast<float>(1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)); };
+            const ImU32 lineCol = IM_COL32(200, 250, 255, 210);
 
-        // ② 縦の辺
-        if(ms >= t1 && ms < t2){
-            const float e = ease3((ms - t1) / EASE_VERT_MS);
-            dl->AddLine(ImVec2(cx, cy), ImVec2(cx, cy + (oy - cy) * e), lineCol, 2.0f);
-        }
-
-        if(ms >= t2){
-            // ③ 横に広がる今の枠
-            const float ex = (ms < t3) ? ease3((ms - t2) / EASE_HORZ_MS) : 1.0f;
-            const float curX = cx + (ox - cx) * ex;
-            const ImVec2 c0(std::min(cx, curX), T), c1(std::max(cx, curX), B);
-            // ④ 生成の線（上 → 下）
-            const float bp = (ms < t3) ? 0.0f : static_cast<float>(std::clamp((ms - t3) / EASE_BUILD_MS, 0.0, 1.0));
-            const float scanY = T + (B - T) * bp;
-
-            // まだできていない所：薄い斜線
-            if(c1.x - c0.x > 1.0f && scanY < B){
-                dl->PushClipRect(ImVec2(c0.x, std::max(c0.y, scanY)), c1, true);
-                const float hh = c1.y - c0.y;
-                for(float k = 0.0f; k <= (c1.x - c0.x) + hh; k += 16.0f){
-                    dl->AddLine(ImVec2(c0.x + k, c0.y), ImVec2(c0.x + k - hh, c0.y + hh), IM_COL32(200, 250, 255, 40), 1.0f);
-                }
-                dl->PopClipRect();
+            // ① 光の線（伸びきったら、枠ができる間にだんだん消える）
+            if(ms < t3){
+                const float e = ease3(ms / t1);
+                const float fade = (ms < t1) ? 1.0f : static_cast<float>(1.0 - (ms - t1) / (t3 - t1));
+                const ImVec2 tip(st.origin.x + (cx - st.origin.x) * e, st.origin.y + (cy - st.origin.y) * e);
+                fg->AddLine(st.origin, tip, IM_COL32(200, 250, 255, static_cast<int>(210 * fade)), 2.0f);
+                if(ms < t1) fg->AddRectFilled(ImVec2(tip.x - 3.0f, tip.y - 3.0f), ImVec2(tip.x + 3.0f, tip.y + 3.0f), IM_COL32(255, 255, 255, 220));
             }
+            // ② 縦の辺
+            if(ms >= t1 && ms < t2){
+                const float e = ease3((ms - t1) / EASE_VERT_MS);
+                dl->AddLine(ImVec2(cx, cy), ImVec2(cx, cy + (oy - cy) * e), lineCol, 2.0f);
+            }
+            if(ms >= t2){
+                // ③ 横に広がる今の枠
+                const float ex = (ms < t3) ? ease3((ms - t2) / EASE_HORZ_MS) : 1.0f;
+                const float curX = cx + (ox - cx) * ex;
+                const ImVec2 c0(std::min(cx, curX), T), c1(std::max(cx, curX), B);
+                // ④ 生成の線（上 → 下）
+                const float bp = (ms < t3) ? 0.0f : static_cast<float>(std::clamp((ms - t3) / EASE_BUILD_MS, 0.0, 1.0));
+                const float scanY = T + (B - T) * bp;
+                // まだできていない所：薄い斜線
+                if(c1.x - c0.x > 1.0f && scanY < B){
+                    dl->PushClipRect(ImVec2(c0.x, std::max(c0.y, scanY)), c1, true);
+                    const float hh = c1.y - c0.y;
+                    for(float kk = 0.0f; kk <= (c1.x - c0.x) + hh; kk += 16.0f){
+                        dl->AddLine(ImVec2(c0.x + kk, c0.y), ImVec2(c0.x + kk - hh, c0.y + hh), IM_COL32(200, 250, 255, 40), 1.0f);
+                    }
+                    dl->PopClipRect();
+                }
+                // できた所：背景・枠
+                if(bp > 0.0f){
+                    dl->PushClipRect(ImVec2(L, T), ImVec2(R, scanY), true);
+                    dl->AddRectFilled(ImVec2(L, T), ImVec2(R, B), IM_COL32(14, 14, 26, 245));
+                    dl->AddRect(ImVec2(L + 1.5f, T + 1.5f), ImVec2(R - 1.5f, B - 1.5f), COL_ACCENT, 0.0f, 0, 3.0f);
+                    dl->PopClipRect();
+                    // 生成の先頭：横の光の線と、そのすぐ上のグリッチ（ずれた色の帯）
+                    if(bp < 1.0f){
+                        const uint32_t seed = static_cast<uint32_t>(ImGui::GetTime() * 1000.0 / 30.0);
+                        for(int b = 0; b < 8; b++){
+                            const uint32_t kk = seed * 977u + static_cast<uint32_t>(b) * 131u;
+                            const float y0 = scanY - 4.0f - easeHash01(kk) * 46.0f;
+                            if(y0 < T) continue;
+                            const float hb = 2.0f + easeHash01(kk * 3u) * 6.0f;
+                            const float x0 = L + easeHash01(kk * 5u) * (R - L) * 0.6f;
+                            const float x1 = std::min(R, x0 + 40.0f + easeHash01(kk * 7u) * (R - L) * 0.5f);
+                            const float sh = (easeHash01(kk * 11u) * 2.0f - 1.0f) * 14.0f;
+                            dl->AddRectFilled(ImVec2(x0 + sh - 4.0f, y0), ImVec2(x1 + sh - 4.0f, y0 + hb), IM_COL32(255, 40, 60, 110));
+                            dl->AddRectFilled(ImVec2(x0 + sh + 4.0f, y0), ImVec2(x1 + sh + 4.0f, y0 + hb), IM_COL32(40, 200, 255, 110));
+                            dl->AddRectFilled(ImVec2(x0 + sh, y0), ImVec2(x1 + sh, y0 + hb), IM_COL32(200, 230, 255, 90));
+                        }
+                        dl->AddRectFilled(ImVec2(c0.x, scanY - 5.0f), ImVec2(c1.x, scanY + 5.0f), IM_COL32(200, 250, 255, 70));
+                        dl->AddRectFilled(ImVec2(c0.x, scanY - 1.0f), ImVec2(c1.x, scanY + 1.0f), IM_COL32(255, 255, 255, 230));
+                    }
+                }
+                // 生成が終わるまでは、枠を光の線で描く
+                if(ms < t4) dl->AddRect(c0, c1, lineCol, 0.0f, 0, 2.0f);
+            }
+            dl->PopClipRect();
+        }
 
-            // できた所：背景・タイトル・カード（scanY より上だけ見せる）
-            if(bp > 0.0f){
-                dl->PushClipRect(ImVec2(L, T), ImVec2(R, scanY), true);
-                dl->AddRectFilled(ImVec2(L, T), ImVec2(R, B), IM_COL32(14, 14, 26, 245));
-                dl->AddRect(ImVec2(L + 1.5f, T + 1.5f), ImVec2(R - 1.5f, B - 1.5f), COL_ACCENT, 0.0f, 0, 3.0f);
-                dl->AddText(ImVec2(L + pad.x, T + pad.y - 2.0f), IM_COL32(0, 220, 255, 255), "EASING");
-                dl->AddText(ImVec2(L + pad.x + 80.0f, T + pad.y - 2.0f), IM_COL32(160, 160, 190, 255), "クリックで選ぶ");
+        // ===== 中身（できあがってから、だんだん濃く）=====
+        if(ms >= t4){
+            const float fade = static_cast<float>(std::clamp((ms - t4) / EASE_FADE_MS, 0.0, 1.0));
+            ImGui::PushStyleVar(ImGuiStyleVar_Alpha, std::max(0.01f, fade));
+            const double loop = std::fmod(ImGui::GetTime() * 1000.0, EASE_LOOP_MS);
+            const float dotT = static_cast<float>(std::clamp((loop - 200.0) / (EASE_LOOP_MS - 600.0), 0.0, 1.0));
 
-                // カードの動き：始めに少し止まり、動いて、終わりで少し止まる
-                const double loop = std::fmod(ImGui::GetTime() * 1000.0, EASE_LOOP_MS);
-                const float t = static_cast<float>(std::clamp((loop - 200.0) / (EASE_LOOP_MS - 600.0), 0.0, 1.0));
-                for(int i = 0; i < EASING_COUNT; i++){
-                    const int ez = i + 1;
-                    const bool sel = (ez == cur);
-                    const ImVec2 q0 = cardPos[i], q1(q0.x + EASE_CARD_W, q0.y + EASE_CARD_H);
-                    dl->AddRectFilled(q0, q1, cardHov[i] ? IM_COL32(40, 40, 72, 255) : IM_COL32(24, 24, 40, 255), 4.0f);
-                    dl->AddRect(q0, q1, sel ? COL_ACCENT : (cardHov[i] ? IM_COL32(150, 200, 255, 255) : IM_COL32(80, 80, 110, 255)),
-                                4.0f, 0, sel ? 3.0f : 1.5f);
-                    // 名前と説明
-                    char nm[40];
-                    std::snprintf(nm, sizeof(nm), "%s (%d)", EASINGS[i].name, ez);
-                    dl->AddText(ImVec2(q0.x + 10.0f, q0.y + 8.0f), sel ? IM_COL32(0, 230, 255, 255) : IM_COL32(235, 235, 245, 255), nm);
-                    dl->AddText(ImGui::GetFont(), ImGui::GetFontSize() * 0.8f, ImVec2(q0.x + 10.0f, q0.y + 30.0f),
-                                IM_COL32(160, 160, 190, 255), EASINGS[i].desc);
-                    // グラフ（横 = 時間、縦 = 変化の進み具合）
-                    const ImVec2 g0(q0.x + 16.0f, q0.y + 54.0f), g1(q1.x - 16.0f, q0.y + 140.0f);
+            // ----- 見出し -----
+            {
+                ImGui::TextColored(ImVec4(0.0f, 0.86f, 1.0f, 1.0f), "EASING");
+                ImGui::SameLine(0.0f, 16.0f);
+                ImGui::Text("%s (%d)", easeName(easing).c_str(), easing);
+                ImGui::SameLine(0.0f, 16.0f);
+                ImGui::TextDisabled("選んだ形は、そのままイベントに入ります");
+                ImGui::SameLine(EASE_WIN_W - pad.x - 90.0f);
+                if(ImGui::Button("閉じる##ease", ImVec2(90.0f, 0.0f))) ImGui::CloseCurrentPopup();
+            }
+            const float contentH = EASE_WIN_H - pad.y * 2.0f - titleH - 6.0f;
+
+            // ===== ① プリセット =====
+            ImGui::BeginChild("##easelist", ImVec2(EASE_LIST_W, contentH), true);
+            {
+                const float gap = 8.0f;
+                const float cardW = (ImGui::GetContentRegionAvail().x - gap * 2.0f) / 3.0f;
+                auto card = [&](const char* id, const char* name, const char* desc, int ez, const EaseCurve* cv, bool sel) -> int{
+                    // 戻り値：0 = 何もなし、1 = 左クリック、2 = 右クリック
+                    int res = 0;
+                    const ImVec2 q0 = ImGui::GetCursorScreenPos(), q1(q0.x + cardW, q0.y + EASE_CARD_H);
+                    if(ImGui::InvisibleButton(id, ImVec2(cardW, EASE_CARD_H))) res = 1;   // 左クリック
+                    if(ImGui::IsItemClicked(ImGuiMouseButton_Right)) res = 2;            // 右クリック
+                    if(sel && st.scrollToSel) ImGui::SetScrollHereY(0.3f);               // 開いた最初：選んでいるカードまでスクロール
+                    const bool h2 = ImGui::IsItemHovered();
+                    if(h2 && desc && desc[0]) ImGui::SetTooltip("%s", desc);
+                    ImDrawList* dl = ImGui::GetWindowDrawList();
+                    dl->AddRectFilled(q0, q1, h2 ? IM_COL32(40, 40, 72, 255) : IM_COL32(24, 24, 40, 255), 4.0f);
+                    dl->AddRect(q0, q1, sel ? COL_ACCENT : (h2 ? IM_COL32(150, 200, 255, 255) : IM_COL32(80, 80, 110, 255)), 4.0f, 0, sel ? 3.0f : 1.5f);
+                    dl->AddText(ImGui::GetFont(), ImGui::GetFontSize() * 0.78f, ImVec2(q0.x + 7.0f, q0.y + 5.0f),
+                                sel ? IM_COL32(0, 230, 255, 255) : IM_COL32(235, 235, 245, 255), name);
+                    const ImVec2 g0(q0.x + 10.0f, q0.y + 26.0f), g1(q1.x - 10.0f, q1.y - 8.0f);
                     dl->AddRectFilled(g0, g1, IM_COL32(10, 10, 20, 255));
-                    dl->AddLine(ImVec2(g0.x, g1.y), ImVec2(g1.x, g1.y), IM_COL32(90, 90, 120, 255), 1.0f);
-                    dl->AddLine(ImVec2(g0.x, g0.y), ImVec2(g0.x, g1.y), IM_COL32(90, 90, 120, 255), 1.0f);
-                    drawEaseGraph(dl, g0, g1, ez, sel ? COL_ACCENT : IM_COL32(150, 200, 255, 255), 2.5f, t);
-                    // 動き：ノーツがそのイージングで左から右へ進む（通った跡が薄く残る）
-                    const float trackY = q0.y + 168.0f;
-                    const float tx0 = q0.x + 16.0f, tx1 = q1.x - 16.0f - 34.0f;
-                    dl->AddLine(ImVec2(tx0, trackY), ImVec2(tx1 + 34.0f, trackY), IM_COL32(70, 70, 100, 255), 2.0f);
-                    for(int k = 1; k <= 5; k++){
-                        const float tt = std::max(0.0f, t - k * 0.035f);
-                        const float gx = tx0 + (tx1 - tx0) * easeValue(ez, tt);
-                        dl->AddRectFilled(ImVec2(gx, trackY - 7.0f), ImVec2(gx + 34.0f, trackY + 7.0f),
-                                          IM_COL32(255, 255, 255, 50 - k * 8), 3.0f);
+                    float ymin, ymax;
+                    easeRange(ez, cv, ymin, ymax);
+                    const float span = ymax - ymin;
+                    const float y0l = g1.y - (g1.y - g0.y) * (0.0f - ymin) / span, y1l = g1.y - (g1.y - g0.y) * (1.0f - ymin) / span;
+                    dl->AddLine(ImVec2(g0.x, y0l), ImVec2(g1.x, y0l), IM_COL32(70, 70, 100, 255), 1.0f);
+                    dl->AddLine(ImVec2(g0.x, y1l), ImVec2(g1.x, y1l), IM_COL32(70, 70, 100, 255), 1.0f);
+                    drawEaseGraph(dl, g0, g1, ez, cv, sel ? COL_ACCENT : IM_COL32(150, 200, 255, 255), 2.0f, (h2 || sel) ? dotT : -1.0f, ymin, ymax);
+                    return res;
+                };
+                auto familyTitle = [&](const char* name){
+                    ImGui::Spacing();
+                    ImGui::TextColored(ImVec4(0.6f, 0.8f, 1.0f, 1.0f), "%s", name);
+                };
+                const char* lastFamily = "";
+                int col = 0;
+                for(const auto& p : EASE_PRESETS){
+                    if(std::strcmp(p.family, lastFamily) != 0){
+                        if(col != 0) col = 0;
+                        familyTitle(p.family);
+                        lastFamily = p.family;
                     }
-                    const float nx = tx0 + (tx1 - tx0) * easeValue(ez, t);
-                    dl->AddRectFilled(ImVec2(nx, trackY - 7.0f), ImVec2(nx + 34.0f, trackY + 7.0f), IM_COL32(255, 255, 255, 255), 3.0f);
+                    if(col > 0) ImGui::SameLine(0.0f, gap);
+                    char id[16];
+                    std::snprintf(id, sizeof(id), "##pre%d", p.id);
+                    char nm[48];
+                    std::snprintf(nm, sizeof(nm), "%s (%d)", p.name, p.id);
+                    if(card(id, nm, p.desc, p.id, nullptr, easing == p.id) == 1){
+                        easing = p.id;
+                        st.selPt = -1;
+                        changed = true;
+                    }
+                    col = (col + 1) % 3;
+                }
+                // マイプリセット
+                familyTitle("マイプリセット");
+                auto& ups = userEasePresets();
+                if(ups.empty()) ImGui::TextDisabled("まだありません（② で作って、名前を付けて保存）");
+                int removeIdx = -1;
+                col = 0;
+                for(size_t i = 0; i < ups.size(); i++){
+                    if(col > 0) ImGui::SameLine(0.0f, gap);
+                    char id[40];
+                    std::snprintf(id, sizeof(id), "##user%zu", i);
+                    const bool sel = (easing == EASE_CUSTOM && curve == ups[i].curve);
+                    const int r = card(id, ups[i].name.c_str(), "クリック：使う　右クリック：消す", EASE_CUSTOM, &ups[i].curve, sel);
+                    if(r == 1){
+                        easing = EASE_CUSTOM;
+                        curve = ups[i].curve;
+                        st.selPt = -1;
+                        changed = true;
+                    }
+                    else if(r == 2){
+                        removeIdx = static_cast<int>(i);
+                    }
+                    col = (col + 1) % 3;
+                }
+                if(removeIdx >= 0){
+                    ups.erase(ups.begin() + removeIdx);
+                    saveUserEasePresets();
+                }
+                st.scrollToSel = false;
+            }
+            ImGui::EndChild();
+
+            // ===== ② 自分で作る =====
+            ImGui::SameLine();
+            ImGui::BeginChild("##easeedit", ImVec2(EASE_EDIT_W, contentH), true);
+            {
+                const bool custom = (easing == EASE_CUSTOM && curve.pts.size() >= 2);
+                ImGui::TextColored(ImVec4(0.6f, 0.8f, 1.0f, 1.0f), "自分で作る");
+                ImGui::TextDisabled("ダブルクリック：点を足す　ドラッグ：動かす　右クリック：消す");
+                ImGui::TextDisabled("Shift を押しながらドラッグ：0.05 ごとにそろえる");
+
+                const ImVec2 c0 = ImGui::GetCursorScreenPos();
+                const ImVec2 csz(ImGui::GetContentRegionAvail().x, EASE_CANVAS_H);
+                const ImVec2 c1(c0.x + csz.x, c0.y + csz.y);
+                ImGui::InvisibleButton("##canvas", csz, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
+                const bool cHov = ImGui::IsItemHovered();
+                const bool cAct = ImGui::IsItemActivated();
+                const bool cRight = ImGui::IsItemClicked(ImGuiMouseButton_Right);
+                // グラフの内側（余白を少し取る）
+                const ImVec2 g0(c0.x + 28.0f, c0.y + 10.0f), g1(c1.x - 12.0f, c1.y - 22.0f);
+                auto toScreen = [&](double x, double y){
+                    return ImVec2(g0.x + (g1.x - g0.x) * static_cast<float>(x),
+                                  g1.y - (g1.y - g0.y) * (static_cast<float>(y) - EASE_YMIN) / (EASE_YMAX - EASE_YMIN));
+                };
+                auto toUnit = [&](ImVec2 m, double& x, double& y){
+                    x = (m.x - g0.x) / (g1.x - g0.x);
+                    y = EASE_YMIN + (g1.y - m.y) / (g1.y - g0.y) * (EASE_YMAX - EASE_YMIN);
+                };
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                dl->AddRectFilled(c0, c1, IM_COL32(10, 10, 20, 255), 4.0f);
+                // 目盛り：横 0.1 ごと、縦 0.25 ごと（0 と 1 は明るく）
+                for(int i = 0; i <= 10; i++){
+                    const float x = g0.x + (g1.x - g0.x) * i / 10.0f;
+                    dl->AddLine(ImVec2(x, g0.y), ImVec2(x, g1.y), IM_COL32(40, 40, 60, 255), 1.0f);
+                }
+                for(int i = 0; i <= 8; i++){
+                    const float v = EASE_YMIN + (EASE_YMAX - EASE_YMIN) * i / 8.0f;
+                    const float y = toScreen(0.0, v).y;
+                    const bool main = std::fabs(v) < 1e-3f || std::fabs(v - 1.0f) < 1e-3f;
+                    dl->AddLine(ImVec2(g0.x, y), ImVec2(g1.x, y), main ? IM_COL32(90, 90, 130, 255) : IM_COL32(40, 40, 60, 255), main ? 1.5f : 1.0f);
+                    if(main){
+                        char lb[8];
+                        std::snprintf(lb, sizeof(lb), "%d", static_cast<int>(std::lround(v)));
+                        dl->AddText(ImVec2(c0.x + 8.0f, y - ImGui::GetTextLineHeight() * 0.5f), IM_COL32(150, 150, 180, 255), lb);
+                    }
+                }
+                dl->AddText(ImVec2(g0.x, g1.y + 4.0f), IM_COL32(120, 120, 150, 255), "始め");
+                dl->AddText(ImVec2(g1.x - 30.0f, g1.y + 4.0f), IM_COL32(120, 120, 150, 255), "終わり");
+
+                // 触った：プリセットなら、その形の点から作り始める
+                const ImVec2 mouse = ImGui::GetIO().MousePos;
+                int hovPt = -1;
+                if(custom){
+                    float best = EASE_PICK_PX * EASE_PICK_PX;
+                    for(size_t i = 0; i < curve.pts.size(); i++){
+                        const ImVec2 q = toScreen(curve.pts[i].x, curve.pts[i].y);
+                        const float d = (q.x - mouse.x) * (q.x - mouse.x) + (q.y - mouse.y) * (q.y - mouse.y);
+                        if(d <= best){ best = d; hovPt = static_cast<int>(i); }
+                    }
+                }
+                if(cAct && ImGui::IsMouseDown(ImGuiMouseButton_Left)){
+                    if(!custom){
+                        curve = speedease::presetToCurve(speedease::usable(easing, nullptr) ? easing : 1);
+                        easing = EASE_CUSTOM;
+                        changed = true;
+                        st.selPt = -1;
+                    }
+                    else if(hovPt >= 0){
+                        st.selPt = hovPt;
+                        st.dragging = true;
+                    }
+                    else if(ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)){
+                        double x, y;
+                        toUnit(mouse, x, y);
+                        x = std::clamp(x, 0.001, 0.999);
+                        y = std::clamp(y, static_cast<double>(EASE_YMIN), static_cast<double>(EASE_YMAX));
+                        size_t at = 1;
+                        while(at < curve.pts.size() - 1 && curve.pts[at].x < x) at++;
+                        curve.pts.insert(curve.pts.begin() + at, EasePoint{x, y, false});
+                        st.selPt = static_cast<int>(at);
+                        st.dragging = true;
+                        changed = true;
+                    }
+                    else{
+                        st.selPt = -1;
+                    }
+                }
+                if(!ImGui::IsMouseDown(ImGuiMouseButton_Left)) st.dragging = false;
+                if(easing == EASE_CUSTOM && st.dragging && st.selPt > 0 && st.selPt < static_cast<int>(curve.pts.size()) - 1){
+                    double x, y;
+                    toUnit(mouse, x, y);
+                    if(ImGui::GetIO().KeyShift){ x = std::round(x * 20.0) / 20.0; y = std::round(y * 20.0) / 20.0; }
+                    EasePoint& p = curve.pts[st.selPt];
+                    const double lo = curve.pts[st.selPt - 1].x, hi = curve.pts[st.selPt + 1].x;
+                    const double nx = std::clamp(x, lo, hi);
+                    const double ny = std::clamp(y, static_cast<double>(EASE_YMIN), static_cast<double>(EASE_YMAX));
+                    if(nx != p.x || ny != p.y){ p.x = nx; p.y = ny; changed = true; }
+                }
+                // 右クリック：点を消す（最初と最後の点は消さない）
+                if(cRight && easing == EASE_CUSTOM && hovPt > 0 && hovPt < static_cast<int>(curve.pts.size()) - 1){
+                    curve.pts.erase(curve.pts.begin() + hovPt);
+                    st.selPt = -1;
+                    st.dragging = false;
+                    changed = true;
+                }
+
+                // 曲線と点
+                dl->PushClipRect(c0, c1, true);
+                if(easing == EASE_CUSTOM && curve.pts.size() >= 2){
+                    drawEaseGraph(dl, g0, g1, EASE_CUSTOM, &curve, COL_ACCENT, 2.5f, dotT, EASE_YMIN, EASE_YMAX);
+                    for(size_t i = 0; i < curve.pts.size(); i++){
+                        const ImVec2 q = toScreen(curve.pts[i].x, curve.pts[i].y);
+                        const bool fixed = (i == 0 || i + 1 == curve.pts.size());
+                        const bool sel = static_cast<int>(i) == st.selPt;
+                        const ImU32 pc = fixed ? IM_COL32(140, 140, 160, 255) : (sel ? IM_COL32(255, 220, 80, 255) : IM_COL32(255, 255, 255, 255));
+                        if(curve.pts[i].corner){
+                            dl->AddRectFilled(ImVec2(q.x - 5.0f, q.y - 5.0f), ImVec2(q.x + 5.0f, q.y + 5.0f), pc);   // 角の点は四角
+                        }
+                        else{
+                            dl->AddCircleFilled(q, 5.5f, pc);
+                        }
+                        if(static_cast<int>(i) == hovPt || sel) dl->AddCircle(q, 9.0f, IM_COL32(0, 200, 255, 200), 0, 2.0f);
+                    }
+                }
+                else{
+                    float ymin = EASE_YMIN, ymax = EASE_YMAX;
+                    drawEaseGraph(dl, g0, g1, easing, &curve, IM_COL32(150, 200, 255, 140), 2.0f, dotT, ymin, ymax);
+                    if(cHov){
+                        const char* msg = "クリックすると、この形の点から作り始めます";
+                        const ImVec2 ts = ImGui::CalcTextSize(msg);
+                        dl->AddRectFilled(ImVec2((c0.x + c1.x - ts.x) * 0.5f - 8.0f, c0.y + 14.0f), ImVec2((c0.x + c1.x + ts.x) * 0.5f + 8.0f, c0.y + 20.0f + ts.y),
+                                          IM_COL32(0, 0, 0, 180), 4.0f);
+                        dl->AddText(ImVec2((c0.x + c1.x - ts.x) * 0.5f, c0.y + 17.0f), IM_COL32(230, 230, 240, 255), msg);
+                    }
                 }
                 dl->PopClipRect();
+                dl->AddRect(c0, c1, IM_COL32(80, 80, 110, 255), 4.0f, 0, 1.0f);
 
-                // 生成の先頭：横の光の線と、そのすぐ上のグリッチ（ずれた色の帯）
-                if(bp < 1.0f){
-                    const uint32_t seed = static_cast<uint32_t>(ImGui::GetTime() * 1000.0 / 30.0);
-                    for(int b = 0; b < 8; b++){
-                        const uint32_t k = seed * 977u + static_cast<uint32_t>(b) * 131u;
-                        const float y0 = scanY - 4.0f - easeHash01(k) * 46.0f;
-                        if(y0 < T) continue;
-                        const float hb = 2.0f + easeHash01(k * 3u) * 6.0f;
-                        const float x0 = L + easeHash01(k * 5u) * (R - L) * 0.6f;
-                        const float x1 = std::min(R, x0 + 40.0f + easeHash01(k * 7u) * (R - L) * 0.5f);
-                        const float sh = (easeHash01(k * 11u) * 2.0f - 1.0f) * 14.0f;
-                        dl->AddRectFilled(ImVec2(x0 + sh - 4.0f, y0), ImVec2(x1 + sh - 4.0f, y0 + hb), IM_COL32(255, 40, 60, 110));
-                        dl->AddRectFilled(ImVec2(x0 + sh + 4.0f, y0), ImVec2(x1 + sh + 4.0f, y0 + hb), IM_COL32(40, 200, 255, 110));
-                        dl->AddRectFilled(ImVec2(x0 + sh, y0), ImVec2(x1 + sh, y0 + hb), IM_COL32(200, 230, 255, 90));
+                // 選んだ点の数値・角
+                ImGui::Spacing();
+                if(easing == EASE_CUSTOM && st.selPt >= 0 && st.selPt < static_cast<int>(curve.pts.size())){
+                    EasePoint& p = curve.pts[st.selPt];
+                    const bool fixed = (st.selPt == 0 || st.selPt + 1 == static_cast<int>(curve.pts.size()));
+                    ImGui::Text("点 #%d", st.selPt);
+                    ImGui::SameLine();
+                    if(fixed) ImGui::TextDisabled("（最初・最後の点は動かせません）");
+                    ImGui::PushItemWidth(120.0f);
+                    float fx = static_cast<float>(p.x), fy = static_cast<float>(p.y);
+                    ImGui::BeginDisabled(fixed);
+                    if(ImGui::DragFloat("時間##ept", &fx, 0.002f, 0.0f, 1.0f, "%.3f")){
+                        p.x = std::clamp(static_cast<double>(fx), curve.pts[st.selPt - 1].x, curve.pts[st.selPt + 1].x);
+                        changed = true;
                     }
-                    dl->AddRectFilled(ImVec2(c0.x, scanY - 5.0f), ImVec2(c1.x, scanY + 5.0f), IM_COL32(200, 250, 255, 70));
-                    dl->AddRectFilled(ImVec2(c0.x, scanY - 1.0f), ImVec2(c1.x, scanY + 1.0f), IM_COL32(255, 255, 255, 230));
+                    ImGui::SameLine();
+                    if(ImGui::DragFloat("変化##ept", &fy, 0.005f, EASE_YMIN, EASE_YMAX, "%.3f")){
+                        p.y = std::clamp(static_cast<double>(fy), static_cast<double>(EASE_YMIN), static_cast<double>(EASE_YMAX));
+                        changed = true;
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::PopItemWidth();
+                    if(ImGui::Checkbox("角（この点の両側をまっすぐな線にする）##ept", &p.corner)) changed = true;
+                }
+                else{
+                    ImGui::TextDisabled("点をクリックで選ぶと、数値と「角」を変えられます");
+                }
+                if(ImGui::Button("直線から作り直す##ease")){
+                    curve.pts = {{0.0, 0.0, true}, {1.0, 1.0, true}};
+                    easing = EASE_CUSTOM;
+                    st.selPt = -1;
+                    changed = true;
+                }
+                ImGui::SameLine();
+                ImGui::BeginDisabled(easing != EASE_CUSTOM);
+                if(ImGui::Button("全部の点をなめらかに##ease")){
+                    for(auto& p : curve.pts) p.corner = false;
+                    changed = true;
+                }
+                ImGui::EndDisabled();
+
+                // マイプリセットに保存（同じ名前があれば上書き）
+                ImGui::Separator();
+                ImGui::PushItemWidth(220.0f);
+                ImGui::InputTextWithHint("##easename", "マイプリセットの名前", st.name, sizeof(st.name));
+                ImGui::PopItemWidth();
+                ImGui::SameLine();
+                ImGui::BeginDisabled(easing != EASE_CUSTOM || st.name[0] == '\0');
+                if(ImGui::Button("マイプリセットに保存##ease")){
+                    auto& ups = userEasePresets();
+                    auto it = std::find_if(ups.begin(), ups.end(), [&](const UserEasePreset& u){ return u.name == st.name; });
+                    if(it != ups.end()) it->curve = curve;
+                    else ups.push_back({st.name, curve});
+                    saveUserEasePresets();
+                }
+                ImGui::EndDisabled();
+            }
+            ImGui::EndChild();
+
+            // ===== ③ プレビュー =====
+            ImGui::SameLine();
+            ImGui::BeginChild("##easepv", ImVec2(0.0f, contentH), true);
+            {
+                ImGui::TextColored(ImVec4(0.6f, 0.8f, 1.0f, 1.0f), "プレビュー");
+                if(preview && preview->notes && preview->events){
+                    const EditorSpeedEvent& ev = preview->self;
+                    const double tFrom = ev.time - EASE_PREVIEW_PRE_MS;
+                    const double tTo   = ev.time + std::max(0, ev.duration) + EASE_PREVIEW_POST_MS;
+                    const double len   = std::max(1.0, tTo - tFrom);
+                    const double t     = tFrom + std::fmod((ImGui::GetTime() - st.pvStart) * 1000.0, len);
+                    ImGui::TextDisabled("前後の譜面をくり返し流します（音なし）");
+                    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+                    const ImVec2 sz(ImGui::GetContentRegionAvail().x, ImGui::GetContentRegionAvail().y - 84.0f);
+                    ImGui::Dummy(sz);
+                    ImDrawList* dl = ImGui::GetWindowDrawList();
+                    drawEasePreviewLanes(dl, p0, sz, *preview, easing, curve, t);
+
+                    // 時間のバー（イベントが変化している間を色で）
+                    const ImVec2 q0 = ImGui::GetCursorScreenPos();
+                    const float bw = ImGui::GetContentRegionAvail().x;
+                    const ImVec2 q1(q0.x + bw, q0.y + 8.0f);
+                    const SDL_Color ec = speedEventColor(ev.isB);
+                    auto bx = [&](double tt){ return q0.x + bw * static_cast<float>((tt - tFrom) / len); };
+                    dl->AddRectFilled(q0, q1, IM_COL32(30, 30, 50, 255), 3.0f);
+                    dl->AddRectFilled(ImVec2(bx(ev.time), q0.y), ImVec2(std::max(bx(ev.time) + 2.0f, bx(ev.time + std::max(0, ev.duration))), q1.y),
+                                      IM_COL32(ec.r, ec.g, ec.b, 160), 3.0f);
+                    dl->AddLine(ImVec2(bx(t), q0.y - 3.0f), ImVec2(bx(t), q1.y + 3.0f), IM_COL32(255, 255, 255, 255), 2.0f);
+                    ImGui::Dummy(ImVec2(bw, 12.0f));
+                    ImGui::Text("%.2f s", t / 1000.0);
+                    ImGui::SameLine();
+                    ImGui::TextColored(ImVec4(ec.r / 255.0f, ec.g / 255.0f, ec.b / 255.0f, 1.0f), "%s → %.2f", speedEventName(ev.isB), ev.target);
+                    if(ImGui::Button("最初から##easepv")) st.pvStart = ImGui::GetTime();
+                }
+                else{
+                    ImGui::TextDisabled("ここではプレビューできません");
                 }
             }
-            // 生成が終わるまでは、枠を光の線で描く
-            if(ms < t4){
-                dl->AddRect(c0, c1, lineCol, 0.0f, 0, 2.0f);
-            }
+            ImGui::EndChild();
+            ImGui::PopStyleVar();
         }
-        dl->PopClipRect();
         ImGui::EndPopup();
     }
     ImGui::PopStyleVar();
@@ -1428,6 +1972,7 @@ inline bool easingPicker(const char* label, int& easing){
 //      ノーツの太さは 30px × thicknessScale（傾けても幅との割合を変えない）。判定枠も同じ
 //    ・レーンは奥（地平線まで）と手前（プレビューの下の端の外まで）の延長線上まで描く
 // =====================================================================
+//    ・平面描画（posMode = 2）のノーツは、プレイと同じく遠近を付けずに描く（x = 960 + dx·zoom、y = 810 − d·zoom、太さは 30px のまま）
 //    ・baseH(f, t)：その false ノーツの、時刻 t の「出現した位置の高さ」（px 固定なら y、スナップなら流れていく高さ）
 inline void drawFalsePreview(ImDrawList* dl, ImVec2 p0, ImVec2 size, const std::vector<EditorFalseNote>& fns,
                              const std::vector<char>& highlight, bool showAll, double t, float tiltDeg,
@@ -1443,8 +1988,11 @@ inline void drawFalsePreview(ImDrawList* dl, ImVec2 p0, ImVec2 size, const std::
     const float zoom = tilted ? 1.0f + 405.0f * sn / CAM : 1.0f;             // LaneTilt::zoomFor と同じ
     const float dMin = tilted ? -0.7f * CAM / std::max(sn, 1e-6f) : -1e9f;  // TiltProjection の dMin と同じ
     // プレイの座標 (x, y) → プレビューの画面の位置（TiltProjection::map と同じ式 × k）
+    //   flatNow：今描いているのが平面描画のノーツ（遠近を付けない。zoom だけ掛ける）
+    bool flatNow = false;
     auto proj = [&](float px, float py) -> ImVec2{
         if(!tilted) return ImVec2(cx + (px - PLAY_CENTER_X) * k, jy - (PLAY_JUDGE_Y - py) * k);
+        if(flatNow) return ImVec2(cx + (px - PLAY_CENTER_X) * zoom * k, jy - (PLAY_JUDGE_Y - py) * zoom * k);
         const float d = std::max(PLAY_JUDGE_Y - py, dMin);
         const float s = CAM / (CAM + d * sn);
         return ImVec2(cx + (px - PLAY_CENTER_X) * s * zoom * k, jy - d * cs * s * zoom * k);
@@ -1493,6 +2041,7 @@ inline void drawFalsePreview(ImDrawList* dl, ImVec2 p0, ImVec2 size, const std::
         const EditorFalseNote& f = fns[ni];
         if(t < f.start || t >= f.end) continue;
         const double e = t - f.start;
+        flatNow = (f.posMode == 2);
         int type = f.type;
         bool isLong = f.isLong;
         for(const auto& l : f.changes){
@@ -1506,7 +2055,7 @@ inline void drawFalsePreview(ImDrawList* dl, ImVec2 p0, ImVec2 size, const std::
         const float ncx = laneLeft + static_cast<float>(f.x) * PLAY_LANE_W + static_cast<float>(std::sin(a) * f.speed * e);
         const float ncy = PLAY_JUDGE_Y - static_cast<float>(baseH(f, t)) - static_cast<float>(std::cos(a) * f.speed * e);
         const float x0 = ncx + 8.0f, x1 = ncx + f.width * PLAY_LANE_W - 8.0f;
-        const float noteH = headHAt(PLAY_JUDGE_Y - ncy);   // プレイと同じ太さ
+        const float noteH = flatNow ? PLAY_HEAD_H : headHAt(PLAY_JUDGE_Y - ncy);   // プレイと同じ太さ
         const float headTop = ncy - noteH * 0.5f, headBot = ncy + noteH * 0.5f;
         const float top = (isLong && f.longPx > 0.0) ? headTop - static_cast<float>(f.longPx) : headTop;
 
@@ -1559,6 +2108,8 @@ inline void drawFalsePreview(ImDrawList* dl, ImVec2 p0, ImVec2 size, const std::
 //    変えた値はすぐノーツに入る（ウィンドウを閉じる必要はない）
 // =====================================================================
 inline constexpr double FALSE_HEIGHT_MAX = 1500.0;
+inline constexpr double FALSE_HEIGHT_MIN = -500.0;    // 高さのウィンドウの図の下の端（マイナス = 判定ラインより下）
+inline constexpr double FALSE_PX_MIN     = -2000.0;   // px 固定で置ける一番下（配置のウィンドウ・ドラッグ）
 
 inline bool heightPicker(const char* label, EditorFalseNote& f){
     bool changed = false;
@@ -1582,7 +2133,7 @@ inline bool heightPicker(const char* label, EditorFalseNote& f){
         // 右の小さな印：レーンの中の高さの位置
         const float mx0 = b1.x - 22.0f, mx1 = b1.x - 6.0f;
         dl->AddRectFilled(ImVec2(mx0, b0.y + 3.0f), ImVec2(mx1, b1.y - 3.0f), IM_COL32(10, 10, 20, 255));
-        const float r = static_cast<float>(std::clamp(f.y / FALSE_HEIGHT_MAX, 0.0, 1.0));
+        const float r = static_cast<float>(std::clamp((f.y - FALSE_HEIGHT_MIN) / (FALSE_HEIGHT_MAX - FALSE_HEIGHT_MIN), 0.0, 1.0));
         const float my = (b1.y - 4.0f) - (h - 8.0f) * r;
         dl->AddLine(ImVec2(mx0, my), ImVec2(mx1, my), IM_COL32(255, 120, 200, 255), 2.0f);
     }
@@ -1612,11 +2163,12 @@ inline bool heightPicker(const char* label, EditorFalseNote& f){
         const ImVec2 c0 = ImGui::GetCursorScreenPos();
         ImGui::InvisibleButton("##hcanvas", cs);
         const float topPad = 10.0f, botPad = 40.0f;
-        const float judgeYc = c0.y + cs.y - botPad;
-        const float perPx = (cs.y - topPad - botPad) / static_cast<float>(FALSE_HEIGHT_MAX);
+        //   図の下の端 = FALSE_HEIGHT_MIN（判定ラインより下）、上の端 = FALSE_HEIGHT_MAX
+        const float perPx = (cs.y - topPad - botPad) / static_cast<float>(FALSE_HEIGHT_MAX - FALSE_HEIGHT_MIN);
+        const float judgeYc = c0.y + cs.y - botPad + static_cast<float>(FALSE_HEIGHT_MIN) * perPx;   // 高さ 0（判定ライン）の所
         if(ImGui::IsItemActive()){   // 図の上をクリック・ドラッグ：その高さにする（10px ごとに丸める）
             const float my = ImGui::GetIO().MousePos.y;
-            f.y = std::clamp(std::round((judgeYc - my) / perPx / 10.0f) * 10.0, 0.0, FALSE_HEIGHT_MAX);
+            f.y = std::clamp(std::round((judgeYc - my) / perPx / 10.0f) * 10.0, FALSE_HEIGHT_MIN, FALSE_HEIGHT_MAX);
             changed = true;
         }
         {
@@ -1627,7 +2179,7 @@ inline bool heightPicker(const char* label, EditorFalseNote& f){
             dl->AddRectFilled(ImVec2(lx, c0.y), ImVec2(lx + laneW * 6.0f, c1.y), IM_COL32(4, 4, 10, 255));
             for(int i = 0; i <= 6; i++) dl->AddLine(ImVec2(lx + laneW * i, c0.y), ImVec2(lx + laneW * i, c1.y), IM_COL32(140, 200, 230, 110));
             // 目盛り（250px ごと）
-            for(int v = 0; v <= static_cast<int>(FALSE_HEIGHT_MAX); v += 250){
+            for(int v = static_cast<int>(FALSE_HEIGHT_MIN); v <= static_cast<int>(FALSE_HEIGHT_MAX); v += 250){
                 const float y = judgeYc - v * perPx;
                 dl->AddLine(ImVec2(lx - 6.0f, y), ImVec2(lx, y), IM_COL32(160, 160, 190, 255));
                 char t[16];
@@ -1652,8 +2204,8 @@ inline bool heightPicker(const char* label, EditorFalseNote& f){
         const float step = ImGui::GetIO().KeyShift ? 1.0f : 10.0f;
         float yv = static_cast<float>(f.y);
         ImGui::SetNextItemWidth(cs.x);
-        if(ImGui::SliderFloat("##hbar", &yv, 0.0f, static_cast<float>(FALSE_HEIGHT_MAX), "%.0f px")){ f.y = std::round(yv); changed = true; }
-        if(ImGui::Button("-##hm", ImVec2(40.0f, 0.0f))){ f.y = std::max(0.0, f.y - step); changed = true; }
+        if(ImGui::SliderFloat("##hbar", &yv, static_cast<float>(FALSE_HEIGHT_MIN), static_cast<float>(FALSE_HEIGHT_MAX), "%.0f px")){ f.y = std::round(yv); changed = true; }
+        if(ImGui::Button("-##hm", ImVec2(40.0f, 0.0f))){ f.y = std::max(FALSE_PX_MIN, f.y - step); changed = true; }
         ImGui::SameLine();
         ImGui::SetNextItemWidth(cs.x - 40.0f * 2.0f - ImGui::GetStyle().ItemSpacing.x * 2.0f);
         if(ImGui::InputDouble("##hnum", &f.y, 0.0, 0.0, "%.0f")){ changed = true; }   // クリックするとキーボードで打てる
@@ -1752,8 +2304,18 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
     syncDifficultyBuffers();
 
     Mix_Music* bgm = nullptr;
+    // 曲を選ぶ一覧（FILE の「曲ファイル名」の欄をクリックで開く）
+    std::vector<std::string> bgmPickFiles;   // sounds フォルダの曲のファイル名
+    std::string bgmPickFolder;               // 一覧を作ったフォルダ
+    char bgmPickFilter[128] = "";            // 絞り込みの文字
+    bool bgmPickFocus = false;               // 開いた直後に、絞り込みの欄へ文字を打てるようにする
     bool isPlaying = false;
     int32_t scrollTimeMs = 0;
+    // 表示だけの 1ms より細かいずれ（ズームでマウスの所を動かさないため。scrollTimeMs は 1ms 単位なので）
+    //   画面の位置 ⇔ 時刻 の変換は「scrollTimeMs + scrollSubMs」を使う。scrollTimeMs がほかの操作（再生・スクロールなど）で
+    //   変わったら 0 に戻す（scrollSubBase と比べる）
+    double  scrollSubMs = 0.0;
+    int32_t scrollSubBase = 0;
     uint32_t lastFrameticks = SDL_GetTicks();
     uint32_t lastDriftCheckTicks = 0;
 
@@ -1773,11 +2335,44 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
         printf("効果音読込失敗\n");
     }
 
+    // 曲の音を、譜面の時刻 chartTimeMs の所へ合わせる（曲ファイル上の位置 = 譜面の時刻 + オフセット）
+    //   🌟 修正：前は「曲ファイル上の位置が 0 秒より後のときだけ」動かしていたので、0ms へ戻しても音が前の位置のまま残り、
+    //     そのあと「ずれの補正」が少しずつ譜面の位置を音のほうへ引っぱって、大きくずれていた（「先頭へ」は曲を止めて最初から
+    //     鳴らし直すので、ずれなかった）。今はいつでも動かす
+    //   曲ファイル上の位置がマイナス（オフセットがマイナスで、曲が始まる前）のときは、音を 0 秒で待たせておき、
+    //     譜面の時刻が曲の始まりに来たら鳴らし始める（audioStartDelayMs）
+    int32_t audioStartDelayMs = 0;
     auto seekMusicIfNeeded = [&](int32_t chartTimeMs){
-        double audioPosSec = std::max(0.0, (chartTimeMs + meta.offsetMs) / 1000.0);
-        if(audioPosSec > 0.001){
-            Mix_SetMusicPosition(audioPosSec);
+        if(!bgm) return;
+        const double audioPosMs = chartTimeMs + meta.offsetMs;
+        if(audioPosMs >= 0.0){
+            Mix_SetMusicPosition(audioPosMs / 1000.0);
+            if(audioStartDelayMs > 0 && isPlaying) Mix_ResumeMusic();
+            audioStartDelayMs = 0;
         }
+        else{
+            Mix_SetMusicPosition(0.0);
+            audioStartDelayMs = static_cast<int32_t>(std::lround(-audioPosMs));
+            if(isPlaying) Mix_PauseMusic();
+        }
+    };
+
+    // 曲の長さ（譜面の ms。曲ファイルの長さ − オフセット）。曲を選び直したときだけ読み直す
+    //   再生用の bgm とは別に読んで長さだけ調べる（鳴っている曲には触らない）。読めなければ −1
+    std::string durationBgmName;
+    double bgmDurationMs = -1.0;
+    auto songEndChartMs = [&]() -> double{
+        if(meta.bgm != durationBgmName){
+            durationBgmName = meta.bgm;
+            bgmDurationMs = -1.0;
+            if(!meta.bgm.empty()){
+                if(Mix_Music* m = Mix_LoadMUS(("sounds/" + meta.bgm).c_str())){
+                    bgmDurationMs = Mix_MusicDuration(m) * 1000.0;
+                    Mix_FreeMusic(m);
+                }
+            }
+        }
+        return bgmDurationMs > 0.0 ? bgmDurationMs - meta.offsetMs : -1.0;
     };
 
     auto getCurrentBpm = [&](int32_t timeMs) -> double {
@@ -1832,6 +2427,11 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
     };
 
     double pixelsPerMs = 0.3;
+    // ズーム：Ctrl + ホイール。マウスの所にある時刻が、ズームの前と後で同じ画面の位置に残るように伸び縮みする
+    //   （マウスがレーンの外・再生中は、判定ラインの所を中心にする）
+    //   上限 ZOOM_MAX：1920 分の間隔（120BPM で約 1ms）が、ノーツの太さ（30px）より十分に広く見えるまで
+    static constexpr double ZOOM_MIN = 0.02, ZOOM_MAX = 100.0;
+    static constexpr double ZOOM_STEP = 1.18;        // ホイール 1 目盛りで何倍か
     int judgeY = static_cast<int>(SCREEN_H * (3.0 / 4.0));
     int laneWidth = SCREEN_W / 16;
     int startX = SCREEN_W / 2 - (laneWidth * 3);
@@ -1886,9 +2486,11 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
     ImVec2  eventMenuPos(0.0f, 0.0f);       // メニューを出す位置（マウスの位置）
     double  eventMenuSpeed = 1.0;           // SPEED の目標値
     int     eventMenuSpeedEasing = 1;       // SPEED のイージング
+    EaseCurve eventMenuSpeedCurve;          // SPEED のイージングが 100（自分で作った曲線）のときの点
     int     eventMenuSpeedDuration = 500;   // SPEED の変化にかける時間
     double  eventMenuBSpeed = 0.0;          // B_SPEED の目標の速度（A と同じ単位。0 = 止める）
     int     eventMenuBSpeedEasing = 1;      // B_SPEED のイージング
+    EaseCurve eventMenuBSpeedCurve;         // B_SPEED のイージングが 100 のときの点
     int     eventMenuBSpeedDuration = 500;  // B_SPEED の変化にかける時間
     double  eventMenuBpm = 120.0;           // BPM の値
     int     eventMenuSigNum = 4;            // 拍子の分子
@@ -1899,6 +2501,10 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
     bool    speedEditOpen = false;
     bool    speedEditCloseRequest = false;
     int     speedEditIndex = -1;            // 編集する SPEED イベントの番号（currentDiff().speedEvents）
+    // Ctrl + 左クリックで掴んだ SPEED（ノーツのように、左右でレーン・上下で時刻を動かし、◀ ▶ で幅を変える）
+    int     speedPickIndex = -1;            // 掴んでいる（幅の矢印を出している）SPEED の番号。−1 = なし
+    int     speedLaneAnchor = 0;            // 掴んだ瞬間のマウスのレーン
+    int     speedLaneOrigin = 0;            // 掴んだ瞬間の SPEED の左端のレーン
     ImVec2  speedEditPos(0.0f, 0.0f);
     struct LabelHit{ SDL_Rect rect; int index; };
     std::vector<LabelHit> speedLabelHits;   // 前のフレームで描いた SPEED の枠（クリックの当たり判定に使う）
@@ -1933,7 +2539,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
     bool moveNotesOnBpmChange = true;
 
     enum class DragMode{ None, MoveNote, ResizeTail, MoveSpeedEvent, MoveBpmEvent, ResizeSpeedDuration, MoveSelection,
-                         CreateFalse, MoveFalse, ResizeFalseEnd, ResizeFalseLong, ResizeWidth };
+                         CreateFalse, MoveFalse, ResizeFalseEnd, ResizeFalseLong, ResizeWidth, MoveSpeedLane };
     DragMode dragMode = DragMode::None;
     int dragNoteIndex = -1;
     int dragEventIndex = -1;
@@ -1945,6 +2551,8 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
     //                  false ノーツの上 → 選ぶ（ドラッグで時刻・位置ごと動かす）、上の端（消滅）→ ドラッグで長さを変える
     //    ・右クリック：false ノーツの上 → 消す、何もない所 → イベントのメニュー
     //    ・Delete：選んでいる false ノーツを消す
+    //    ・Shift + ドラッグの範囲選択：出現（ヘッド）が入ったもの → まとめて動かす・消す。
+    //      消滅（小さな帯の上の端）だけが入ったもの → つまみが水色になり、どれか 1 つをドラッグすると全部の消滅の時刻が同じだけ動く
     //    ・Ctrl を押しながら時刻の線をダブルクリック：その時刻に出る false ノーツの配置のウィンドウ
     //      （縦の位置を「px 固定」か「何分の何マス先のノーツと同じ位置（スナップ）」で決める）
     //    ・TOOL の欄が false ノーツの設定に変わり、DIFFICULTY の欄は隠れる。パレット（ノーツの種類）はそのまま使う
@@ -1955,8 +2563,9 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
     int32_t falseToolLengthMs = 1000;         // 次に置く false ノーツの長さ（クリックしただけのとき）
     EditorFalseNote falseDragOrigin;          // 動かし始めたときの false ノーツ（ずれ量を足して毎回計算し直す）
     int32_t falseDragAnchorTime = 0;          // 動かし始めたときのマウスの時刻
-    int     falseDragAnchorLane = 0;          // 動かし始めたときのマウスのレーン（今は使わない：左右には動かさない）
     int     falseDragAnchorY = 0;             // ドラッグを始めたときのマウスの y（ロングの長さを変えるとき用）
+    int     falseDragAnchorX = 0;             // ドラッグを始めたときのマウスの x
+    int     falseDragAnchorLane = 0;          // ドラッグを始めたときのマウスのレーン（左右に動かすとき用）
     bool    falsePreviewPending = false;      // 出現の位置（ヘッド）を押した：動かさずに離したらプレビューを開く
     bool    falseDragMoved = false;           // 押してから実際に動かしたか
     // false ノーツのプレビューのウィンドウ（ヘッドをクリックで開く）
@@ -1968,9 +2577,11 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
     bool    falsePreviewShowAll = true;       // 同じ時刻に見えているほかの false ノーツも出す（お絵描きの確認用）
     std::vector<char> falsePreviewSet;        // プレビューで濃く描く false ノーツ（番号ごとに 1/0。範囲選択したもの全部など）
     // 範囲選択した false ノーツをまとめて動かすときの、掴んだ瞬間の値
-    struct FalseOrigin{ size_t index; int32_t start, end; std::vector<int32_t> changeTimes; };
+    struct FalseOrigin{ size_t index; int32_t start, end; std::vector<int32_t> changeTimes; double x = 0.0; };
     std::vector<FalseOrigin> falseGroupOrigins;
     int     falseMultiLenMs = 1000;         // 範囲選択した false ノーツの長さを、まとめてそろえるときの値
+    EditorFalseNote falseMulti;             // 範囲選択した false ノーツの位置・出現と消滅・動き方を、まとめてそろえるときの値
+    bool    falseMultiLoaded = false;       // falseMulti に、選んだものの値を読み込んだか（選び直したら読み込み直す）
     int     falseMultiLongDiv = 4;          // 範囲選択した false ロングの長さを、まとめてそろえるときの何分・何マス
     int     falseMultiLongCount = 1;
 
@@ -1980,13 +2591,21 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
     bool    falsePlaceOpen = false;         // 開いているか
     int32_t falsePlaceTime = 0;             // 出現の時刻（ダブルクリックした所に一番近いグリッドの線）
     ImVec2  falsePlacePos(0.0f, 0.0f);      // ウィンドウを出す位置
-    int     falsePlaceMode = 1;             // 置くときの縦の決め方（0 = px 固定、1 = スナップ）
+    int     falsePlaceMode = 1;             // 置くときの縦の決め方（0 = px 描画、1 = スナップ描画、2 = 平面描画）
     int     falsePlaceDiv = 16;             // スナップの何分
     float   falsePlaceRangePx = 1200.0f;    // px 固定の図：見える高さ(px)。Ctrl + ホイールで変える
     float   falsePlaceBasePx = 0.0f;        // px 固定の図：下の端の高さ(px)。ホイールで動かす
     float   falsePlaceRangeBeats = 4.0f;    // スナップの図：見える長さ（拍）。Ctrl + ホイールで変える
     float   falsePlaceBaseBeat = 0.0f;      // スナップの図：下の端が何拍先か。ホイールで 1 マスずつ動かす
     int     falsePlaceDrag = -1;            // 図の上でドラッグしている false ノーツの番号
+    // 配置のウィンドウの範囲選択（Shift + ドラッグ）と、選んだものをまとめて動かすドラッグ
+    bool    falsePlaceBoxing = false;       // 四角を描いている最中か
+    ImVec2  falsePlaceBoxStart(0.0f, 0.0f); // 四角を描き始めた所（画面の座標）
+    bool    falsePlaceGroupDrag = false;    // 選んだものをまとめて動かしている最中か
+    struct PlaceOrigin{ size_t index; double x; double unit; };   // 掴んだ瞬間の横の位置・縦の位置（図の単位）
+    std::vector<PlaceOrigin> falsePlaceOrigins;
+    float   falsePlaceAnchorX = 0.0f;       // 掴んだ瞬間のマウスの x
+    double  falsePlaceAnchorUnit = 0.0;     // 掴んだ瞬間のマウスの縦の位置（図の単位）
     constexpr float FALSE_MODE_NOTE_ALPHA = 0.2f;   // false ノーツ編集中の、ふつうのノーツの濃さ（透明度 8 割）
 
     // =================================================================
@@ -2013,6 +2632,9 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
         int32_t duration;
     };
     std::vector<TailOrigin> tailOrigins;
+    // 範囲選択した A_SPEED・B_SPEED も、選んだノーツと一緒に時刻だけ動かす：掴んだ瞬間の時刻
+    struct SpeedOrigin{ size_t index; int32_t time; };
+    std::vector<SpeedOrigin> speedMoveOrigins;
     bool selectionLaneLocked = false;   // true = 終端を掴んで動かしている（横には動かさない）
 
     // =================================================================
@@ -2023,8 +2645,10 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
     // =================================================================
     struct Blueprint{
         std::vector<EditorNote> notes;   // 先頭のノーツを 0ms とした相対時刻
+        std::vector<EditorSpeedEvent> speedEvents;   // 一緒にコピーした A_SPEED・B_SPEED（同じく相対時刻）
+        std::vector<EditorFalseNote> falseNotes;     // false ノーツ編集中にコピーした false ノーツ（出現の時刻が一番早いものを 0ms）
         std::string copiedAt;            // コピーした時刻（"13:05:42"）
-        int32_t lengthMs = 0;            // 最初のノーツから、最後のノーツ（ロングは終点）まで
+        int32_t lengthMs = 0;            // 最初のノーツ（か SPEED）から、最後のノーツ（ロングは終点）・SPEED の適用時間の終わりまで
     };
     std::vector<Blueprint> blueprints;
     constexpr size_t MAX_BLUEPRINTS = 30;   // これより古いものは消す
@@ -2062,16 +2686,16 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
         FalseGeom g;
         g.fx = static_cast<float>(laneX[0]) + static_cast<float>(f.x) * laneWidth + NOTE_SIDE_MARGIN;
         g.fw = static_cast<float>(f.width * laneWidth) - NOTE_SIDE_MARGIN * 2.0f;
-        g.headY = static_cast<float>(judgeY - (f.start - scrollTimeMs) * pxPerMs);
-        g.endY  = static_cast<float>(judgeY - (f.end   - scrollTimeMs) * pxPerMs);
-        g.tailY = f.isLong ? static_cast<float>(judgeY - (f.start + falseLongMs(f, currentTempoMap()) - scrollTimeMs) * pxPerMs) : g.headY;   // ロングの終端：出現 ＋ ロングの長さ の時刻
+        g.headY = static_cast<float>(judgeY - (f.start - (scrollTimeMs + scrollSubMs)) * pxPerMs);
+        g.endY  = static_cast<float>(judgeY - (f.end   - (scrollTimeMs + scrollSubMs)) * pxPerMs);
+        g.tailY = f.isLong ? static_cast<float>(judgeY - (f.start + falseLongMs(f, currentTempoMap()) - (scrollTimeMs + scrollSubMs)) * pxPerMs) : g.headY;   // ロングの終端：出現 ＋ ロングの長さ の時刻
         g.stripX = g.fx - FALSE_STRIP_GAP - FALSE_STRIP_W;
         return g;
     };
 
     // false ノーツの範囲選択
     auto clearFalseSelection = [&](){
-        for(auto& d : difficulties) for(auto& f : d.falseNotes) f.selected = false;
+        for(auto& d : difficulties) for(auto& f : d.falseNotes){ f.selected = false; f.endSelected = false; }
     };
     auto falseSelectedCount = [&]() -> int{
         int c = 0;
@@ -2098,10 +2722,19 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
     int  widthAnchorX = 0;                     // ドラッグを始めたときのマウスの x
     bool widthLeftSide = false;                // 左の矢印を掴んだか
     bool widthOfFalse = false;                 // false ノーツの幅を変えているか
+    bool widthOfSpeed = false;                 // SPEED の効くレーンの幅を変えているか（Ctrl + 左クリックで掴んだもの）
 
     // 今、幅の矢印を出すノーツ（範囲選択したもの。なければクリックで選んだ 1 個）
     auto widthTargets = [&](double ppm) -> std::vector<WidthTarget>{
         std::vector<WidthTarget> out;
+        // Ctrl + 左クリックで掴んだ SPEED があれば、その線だけ（効くレーンの左右の端に矢印）
+        if(!falseMode && speedPickIndex >= 0 && speedPickIndex < static_cast<int>(currentDiff().speedEvents.size())){
+            const auto& s = currentDiff().speedEvents[speedPickIndex];
+            const float x0 = static_cast<float>(laneX[s.lane]) + NOTE_SIDE_MARGIN;
+            out.push_back({static_cast<size_t>(speedPickIndex), x0, x0 + s.width * laneWidth - NOTE_SIDE_MARGIN * 2.0f,
+                           static_cast<float>(judgeY - (s.time - (scrollTimeMs + scrollSubMs)) * ppm)});
+            return out;
+        }
         if(falseMode){
             const auto& fns = currentDiff().falseNotes;
             bool any = false;
@@ -2111,7 +2744,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                 const auto& f = fns[i];
                 const float x0 = static_cast<float>(laneX[0]) + static_cast<float>(f.x) * laneWidth + NOTE_SIDE_MARGIN;
                 out.push_back({i, x0, x0 + f.width * laneWidth - NOTE_SIDE_MARGIN * 2.0f,
-                               static_cast<float>(judgeY - (f.start - scrollTimeMs) * ppm)});
+                               static_cast<float>(judgeY - (f.start - (scrollTimeMs + scrollSubMs)) * ppm)});
             }
         }
         else{
@@ -2123,7 +2756,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                 const auto& n = ns[i];
                 const float x0 = static_cast<float>(laneX[n.lane]) + NOTE_SIDE_MARGIN;
                 out.push_back({i, x0, x0 + n.width * laneWidth - NOTE_SIDE_MARGIN * 2.0f,
-                               static_cast<float>(judgeY - (n.time - scrollTimeMs) * ppm)});
+                               static_cast<float>(judgeY - (n.time - (scrollTimeMs + scrollSubMs)) * ppm)});
             }
         }
         return out;
@@ -2144,8 +2777,13 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
             const int side = widthArrowHit(t, mx, my);
             if(side < 0) continue;
             widthOrigins.clear();
+            widthOfSpeed = !falseMode && speedPickIndex >= 0;
             for(const auto& u : targets){
-                if(falseMode){
+                if(widthOfSpeed){
+                    const auto& sp = currentDiff().speedEvents[u.index];
+                    widthOrigins.push_back({u.index, static_cast<double>(sp.lane), sp.width});
+                }
+                else if(falseMode){
                     const auto& f = currentDiff().falseNotes[u.index];
                     widthOrigins.push_back({u.index, f.x, f.width});
                 }
@@ -2183,7 +2821,13 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
         for(const auto& o : widthOrigins){
             const double nx = widthLeftSide ? o.x + d : o.x;
             const int nw = widthLeftSide ? o.width - d : o.width + d;
-            if(widthOfFalse){
+            if(widthOfSpeed){
+                if(o.index >= currentDiff().speedEvents.size()) continue;
+                auto& sp = currentDiff().speedEvents[o.index];
+                sp.lane = static_cast<int>(std::lround(nx));
+                sp.width = nw;
+            }
+            else if(widthOfFalse){
                 if(o.index >= currentDiff().falseNotes.size()) continue;
                 auto& f = currentDiff().falseNotes[o.index];
                 f.x = nx;
@@ -2204,6 +2848,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                 n.selected = false;
                 n.tailSelected = false;
             }
+            for(auto& s : d.speedEvents) s.selected = false;
         }
     };
 
@@ -2216,11 +2861,20 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
         return c;
     };
 
+    // 範囲選択で選んでいる A_SPEED・B_SPEED の数
+    auto countSelectedSpeed = [&]() -> int {
+        int c = 0;
+        for(const auto& s : currentDiff().speedEvents) if(s.selected) c++;
+        return c;
+    };
+
+    // 選んでいるものの数（ノーツ ＋ A_SPEED・B_SPEED）
     auto countSelected = [&]() -> int {
         int c = 0;
         for(const auto& n : currentDiff().notes){
             if(n.selected) c++;
         }
+        c += countSelectedSpeed();
         return c;
     };
 
@@ -2236,7 +2890,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
     // 四角に入っているノーツに旗を立てる（時間とレーンの両方で判定。時間はヘッドの位置で見る）
     auto updateBoxSelection = [&](double ppm){
         const double t0 = boxStartTime;
-        const double t1 = scrollTimeMs + (judgeY - boxNowY) / ppm;
+        const double t1 = (scrollTimeMs + scrollSubMs) + (judgeY - boxNowY) / ppm;
         const double tMin = std::min(t0, t1);
         const double tMax = std::max(t0, t1);
         const int l0 = laneAtX(boxStartX);
@@ -2245,17 +2899,45 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
         const int lMax = std::max(l0, l1);
 
         // false ノーツ編集中：false ノーツを選ぶ（出現の時刻が四角に入っていて、横が一部でも重なるもの）
+        //   出現の時刻は入っていないが、消滅の時刻（小さな帯の上の端）だけが入っている → 帯の上の端だけを選ぶ
+        //   （ふつうのロングの終端だけを選ぶのと同じ。つまみをドラッグすると、選んだもの全部の消滅の時刻が同じだけ動く）
         if(falseMode){
             for(auto& f : currentDiff().falseNotes){
                 const bool laneHit = (f.x < lMax + 1) && (f.x + f.width > lMin);
                 const bool timeHit = (f.start >= tMin) && (f.start <= tMax);
+                const bool endHit  = (f.end >= tMin) && (f.end <= tMax);
                 f.selected = laneHit && timeHit;
+                f.endSelected = !f.selected && laneHit && endHit;
             }
             return;
         }
 
+        // 四角がレーンにかかっていないとき（レーンの左の SPEED の枠だけを囲んだときなど）は、ノーツは選ばない
+        const int xMin = std::min(boxStartX, boxNowX), xMax = std::max(boxStartX, boxNowX);
+        const bool overLanes = xMax >= laneX[0] && xMin < laneX[0] + laneWidth * 6;
+
+        // A_SPEED・B_SPEED：レーンの左の枠（「A_SPD 1.00x」の箱）が、四角と重なっているものを選ぶ
+        //   枠の位置は、前のフレームで描いた所（speedLabelHits）。画面の外の枠は、時刻が四角に入っていれば選ぶ
+        {
+            const float yA = static_cast<float>(judgeY - (boxStartTime - (scrollTimeMs + scrollSubMs)) * ppm);
+            const float yMin = std::min(yA, static_cast<float>(boxNowY)), yMax = std::max(yA, static_cast<float>(boxNowY));
+            auto& evs = currentDiff().speedEvents;
+            std::vector<char> onScreen(evs.size(), 0);
+            for(auto& ev : evs) ev.selected = false;
+            for(const auto& h : speedLabelHits){
+                if(h.index < 0 || h.index >= static_cast<int>(evs.size())) continue;
+                onScreen[h.index] = 1;
+                const bool hit = h.rect.x < xMax && h.rect.x + h.rect.w > xMin && h.rect.y < yMax && h.rect.y + h.rect.h > yMin;
+                if(hit) evs[h.index].selected = true;
+            }
+            const bool overLabels = xMin < laneX[0] - 10;   // 四角が枠の並ぶ所（レーンの左）にかかっている
+            for(size_t i = 0; i < evs.size(); i++){
+                if(!onScreen[i] && overLabels && evs[i].time >= tMin && evs[i].time <= tMax) evs[i].selected = true;
+            }
+        }
+
         for(auto& n : currentDiff().notes){
-            const bool laneHit = (n.lane <= lMax) && (n.lane + n.width - 1 >= lMin);   // 幅のあるノーツは一部でも重なればOK
+            const bool laneHit = overLanes && (n.lane <= lMax) && (n.lane + n.width - 1 >= lMin);   // 幅のあるノーツは一部でも重なればOK
             const bool timeHit = (n.time >= tMin) && (n.time <= tMax);
             n.selected = laneHit && timeHit;
 
@@ -2266,11 +2948,48 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
         }
     };
 
+    // false ノーツ編集中のコピー：範囲選択したもの＋クリックで選んでいるもの
+    //   出現・消滅・途中の見た目の変わる時刻を、出現が一番早いものからの相対時刻にして入れる
+    auto copyFalseSelection = [&](){
+        auto& fns = currentDiff().falseNotes;
+        if(selectedFalseIndex >= 0 && selectedFalseIndex < static_cast<int>(fns.size())) fns[selectedFalseIndex].selected = true;
+        int32_t base = std::numeric_limits<int32_t>::max();
+        for(const auto& f : fns) if(f.selected) base = std::min(base, f.start);
+        if(base == std::numeric_limits<int32_t>::max()) return;   // 何も選ばれていない
+
+        Blueprint bp;
+        for(const auto& f : fns){
+            if(!f.selected) continue;
+            EditorFalseNote c = f;
+            c.start -= base;
+            c.end   -= base;
+            for(auto& l : c.changes) l.time -= base;
+            c.selected = false;
+            c.endSelected = false;
+            bp.falseNotes.push_back(c);
+            bp.lengthMs = std::max(bp.lengthMs, c.end);
+        }
+        std::stable_sort(bp.falseNotes.begin(), bp.falseNotes.end(),
+                         [](const EditorFalseNote& a, const EditorFalseNote& b){ return a.start < b.start; });
+
+        char tbuf[16] = "--:--:--";
+        const std::time_t now = std::time(nullptr);
+        if(const std::tm* lt = std::localtime(&now)) std::strftime(tbuf, sizeof(tbuf), "%H:%M:%S", lt);
+        bp.copiedAt = tbuf;
+
+        blueprints.insert(blueprints.begin(), bp);
+        if(blueprints.size() > MAX_BLUEPRINTS) blueprints.resize(MAX_BLUEPRINTS);
+    };
+
     auto copySelection = [&](){
+        if(falseMode){ copyFalseSelection(); return; }
         promoteSingleSelection();
         int32_t base = std::numeric_limits<int32_t>::max();
         for(const auto& n : currentDiff().notes){
             if(n.selected) base = std::min(base, n.time);
+        }
+        for(const auto& sp : currentDiff().speedEvents){
+            if(sp.selected) base = std::min(base, sp.time);
         }
         if(base == std::numeric_limits<int32_t>::max()) return;   // 何も選ばれていない
 
@@ -2282,6 +3001,15 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
             c.selected = false;
             c.tailSelected = false;
             bp.notes.push_back(c);
+            bp.lengthMs = std::max(bp.lengthMs, c.time + c.duration);
+        }
+        // A_SPEED・B_SPEED も、同じ基準の相対時刻で入れる（適用時間の終わりまでを長さに入れる）
+        for(const auto& sp : currentDiff().speedEvents){
+            if(!sp.selected) continue;
+            EditorSpeedEvent c = sp;
+            c.time -= base;
+            c.selected = false;
+            bp.speedEvents.push_back(c);
             bp.lengthMs = std::max(bp.lengthMs, c.time + c.duration);
         }
         // 時刻順に並べておく（一覧の小さな図と、貼り付けの順番のため）
@@ -2310,6 +3038,33 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
             n.tailSelected = false;
             currentDiff().notes.push_back(n);
         }
+        // A_SPEED・B_SPEED：同じずれで貼り、時刻の順に並べ直す（番号が変わるので、SPEED の編集ウィンドウは閉じる）
+        if(!blueprints[index].speedEvents.empty()){
+            for(const auto& c : blueprints[index].speedEvents){
+                EditorSpeedEvent sp = c;
+                sp.time += base;
+                sp.selected = true;
+                currentDiff().speedEvents.push_back(sp);
+            }
+            std::stable_sort(currentDiff().speedEvents.begin(), currentDiff().speedEvents.end(),
+                             [](const EditorSpeedEvent& a, const EditorSpeedEvent& b){ return a.time < b.time; });
+            speedEditOpen = false;
+            speedEditIndex = -1;
+        }
+        // false ノーツ：同じずれで貼る（出現・消滅・途中の見た目の時刻をまとめてずらす）。貼ったものが選ばれた状態になる
+        if(!blueprints[index].falseNotes.empty()){
+            clearFalseSelection();
+            selectedFalseIndex = -1;
+            for(const auto& c : blueprints[index].falseNotes){
+                EditorFalseNote f = c;
+                f.start += base;
+                f.end   += base;
+                for(auto& l : f.changes) l.time += base;
+                f.selected = true;
+                f.endSelected = false;
+                currentDiff().falseNotes.push_back(f);
+            }
+        }
         selectedNoteIndex = -1;
     };
     // Ctrl+V・メニューの「貼り付け」：最前（一番新しい）のブループリントを貼る
@@ -2321,12 +3076,21 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
         for(auto& n : currentDiff().notes){
             if(n.selected) n.lane = 6 - n.lane - n.width;
         }
+        for(auto& sp : currentDiff().speedEvents){
+            if(sp.selected) sp.lane = 6 - sp.lane - sp.width;   // SPEED の効くレーンも左右反転
+        }
     };
 
     auto deleteSelection = [&](){
         promoteSingleSelection();
         std::erase_if(currentDiff().notes, [](const EditorNote& n){ return n.selected; });
+        if(countSelectedSpeed() > 0){
+            std::erase_if(currentDiff().speedEvents, [](const EditorSpeedEvent& sp){ return sp.selected; });
+            speedEditOpen = false;   // 番号がずれるので、SPEED の編集ウィンドウは閉じる
+            speedEditIndex = -1;
+        }
         selectedNoteIndex = -1;   // 番号がずれるので、クリック選択は解除する
+        speedPickIndex = -1;
         dragMode = DragMode::None;
         dragNoteIndex = -1;
     };
@@ -2518,6 +3282,8 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
         uint32_t frameDeltaMs = nowTicks - lastFrameticks;
         lastFrameticks = nowTicks;
 
+        if(scrollTimeMs != scrollSubBase){ scrollSubMs = 0.0; scrollSubBase = scrollTimeMs; }   // 再生などで動いた → 細かいずれは無し
+
         if(currentDiffIndex < 0) currentDiffIndex = 0;
         if(currentDiffIndex >= static_cast<int>(difficulties.size())) currentDiffIndex = static_cast<int>(difficulties.size()) - 1;
 
@@ -2530,6 +3296,16 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
             }
             else{
                 scrollTimeMs += static_cast<int32_t>(frameDeltaMs);
+            }
+        }
+
+        // 曲が始まる前（オフセットがマイナス）を再生中：待つ時間が終わったら、曲を 0 秒から鳴らし始める
+        if(isPlaying && bgm && audioStartDelayMs > 0 && pendingAudioLatencyMs == 0){
+            audioStartDelayMs -= static_cast<int32_t>(frameDeltaMs);
+            if(audioStartDelayMs <= 0){
+                audioStartDelayMs = 0;
+                Mix_SetMusicPosition(0.0);
+                Mix_ResumeMusic();
             }
         }
 
@@ -2561,6 +3337,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
         }
 
         double currentBpmAtPlayhead = getCurrentBpm(scrollTimeMs);
+        if(scrollTimeMs != scrollSubBase){ scrollSubMs = 0.0; scrollSubBase = scrollTimeMs; }   // 再生で動いた
         double effectivePixelsPerMs = pixelsPerMs * (currentBpmAtPlayhead / currentDiff().bpm);
 
         // =================================================================
@@ -2571,7 +3348,46 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
         //    ・どちらを掴んでも、選んだもの全部を一緒に動かす（ヘッドごと選んだもの → 位置、終端だけ → 長さ）
         //  戻り値：掴めたら true
         // =================================================================
+        // 選んでいる A_SPEED・B_SPEED の、掴んだ瞬間の時刻を覚える（MoveSelection で一緒に動かす）
+        auto collectSpeedOrigins = [&](){
+            speedMoveOrigins.clear();
+            const auto& evs = currentDiff().speedEvents;
+            for(size_t j = 0; j < evs.size(); j++){
+                if(evs[j].selected) speedMoveOrigins.push_back({j, evs[j].time});
+            }
+        };
+
         auto grabSelectionAt = [&](int mx, int my) -> bool {
+            // 選んでいる SPEED の枠（レーンの左）を掴んだ → 選んだもの全部を、時刻だけ動かす（レーンは変えない）
+            for(const auto& h : speedLabelHits){
+                if(h.index < 0 || h.index >= static_cast<int>(currentDiff().speedEvents.size())) continue;
+                if(!currentDiff().speedEvents[h.index].selected) continue;
+                if(mx < h.rect.x || mx >= h.rect.x + h.rect.w || my < h.rect.y || my >= h.rect.y + h.rect.h) continue;
+                const double rawTime = (scrollTimeMs + scrollSubMs) + (judgeY - my) / effectivePixelsPerMs;
+                dragMode = DragMode::MoveSelection;
+                moveOrigins.clear();
+                tailOrigins.clear();
+                const auto& notes = currentDiff().notes;
+                for(size_t j = 0; j < notes.size(); j++){
+                    if(notes[j].selected){
+                        MoveOrigin o;
+                        o.index = j;
+                        o.time = notes[j].time;
+                        o.lane = notes[j].lane;
+                        moveOrigins.push_back(o);
+                    }
+                    else if(notes[j].tailSelected){
+                        tailOrigins.push_back({j, notes[j].duration});
+                    }
+                }
+                collectSpeedOrigins();
+                moveAnchorTime = std::max<int32_t>(0, snapToGrid(rawTime));
+                moveAnchorLane = 0;
+                selectionLaneLocked = true;
+                selectedNoteIndex = -1;
+                return true;
+            }
+
             int lane = -1;
             for(int l = 0; l < 6; l++){
                 if(mx >= laneX[l] && mx < laneX[l] + laneWidth){ lane = l; break; }
@@ -2579,7 +3395,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
             if(lane < 0) return false;
 
             const float HIT_PAD_PX = NOTE_HEAD_H * 0.5f + 10.0f;
-            auto yOf = [&](double t){ return static_cast<float>(judgeY - (t - scrollTimeMs) * effectivePixelsPerMs); };
+            auto yOf = [&](double t){ return static_cast<float>(judgeY - (t - (scrollTimeMs + scrollSubMs)) * effectivePixelsPerMs); };
             const float fy = static_cast<float>(my);
             auto& notes = currentDiff().notes;
 
@@ -2601,7 +3417,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
             }
             if(!grabbed) return false;
 
-            const double rawTime = scrollTimeMs + (judgeY - my) / effectivePixelsPerMs;
+            const double rawTime = (scrollTimeMs + scrollSubMs) + (judgeY - my) / effectivePixelsPerMs;
             dragMode = DragMode::MoveSelection;
             moveOrigins.clear();
             tailOrigins.clear();
@@ -2617,6 +3433,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                     tailOrigins.push_back({j, notes[j].duration});
                 }
             }
+            collectSpeedOrigins();
             moveAnchorTime = std::max<int32_t>(0, snapToGrid(rawTime));
             moveAnchorLane = lane;
             selectionLaneLocked = grabbedTail;   // 終端を掴んだときは、横（レーン）には動かさない
@@ -2749,7 +3566,10 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                         selectedFalseIndex = -1;
                         continue;
                     }
-                    if(key == SDLK_DELETE || (ctrlDown && (key == SDLK_c || key == SDLK_v || key == SDLK_r))) continue;
+                    // Ctrl+C：選んでいる false ノーツをブループリントへ　Ctrl+V：最前のブループリントを判定ラインの位置へ
+                    if(ctrlDown && key == SDLK_c){ copyFalseSelection(); continue; }
+                    if(ctrlDown && key == SDLK_v){ pasteClipboard();     continue; }
+                    if(ctrlDown && key == SDLK_r) continue;   // 左右反転は false ノーツでは使わない
                 }
                 if(ctrlDown && key == SDLK_c){ copySelection();   continue; }
                 if(ctrlDown && key == SDLK_v){ pasteClipboard();  continue; }
@@ -2775,10 +3595,26 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                 bool ctrlHeld = (mod & KMOD_CTRL) != 0;
 
                 if(ctrlHeld){
-                    double zoomFactor = (e.wheel.y > 0) ? 1.15 : (1.0 / 1.15);
-                    pixelsPerMs *= zoomFactor;
-                    if(pixelsPerMs < 0.02) pixelsPerMs = 0.02;
-                    if(pixelsPerMs > 3.0) pixelsPerMs = 3.0;
+                    // 目盛りの細かいホイール・タッチパッドでも、回した量に合わせて少しずつ（preciseY）
+                    const double notches = (e.wheel.preciseY != 0.0f) ? static_cast<double>(e.wheel.preciseY) : static_cast<double>(e.wheel.y);
+                    const double newPpm = std::clamp(pixelsPerMs * std::pow(ZOOM_STEP, notches), ZOOM_MIN, ZOOM_MAX);
+                    // マウスの所の時刻を、ズームの後も同じ画面の位置に残す
+                    //   時刻 = 表示の時刻 ＋ (判定ライン − y) ÷ 拡大率 → ズームの後の表示の時刻を逆に求める
+                    int wmx = 0, wmy = 0;
+                    SDL_GetMouseState(&wmx, &wmy);
+                    if(scrollTimeMs != scrollSubBase){ scrollSubMs = 0.0; scrollSubBase = scrollTimeMs; }
+                    const bool anchorMouse = !isPlaying && wmx >= laneX[0] - 40 && wmx < laneX[5] + laneWidth + 40 && wmy >= 0 && wmy < SCREEN_H;
+                    const double ratio = effectivePixelsPerMs / pixelsPerMs;   // BPM の変化ぶん（表示の拡大率 = 拡大率 × これ）
+                    const double dy = anchorMouse ? static_cast<double>(judgeY - wmy) : 0.0;
+                    const double view = scrollTimeMs + scrollSubMs;
+                    const double anchorT = view + dy / effectivePixelsPerMs;
+                    pixelsPerMs = newPpm;
+                    effectivePixelsPerMs = newPpm * ratio;   // 同じフレームのあとの操作も、新しい拡大率で
+                    const double newView = std::max(0.0, anchorT - dy / (newPpm * ratio));
+                    scrollTimeMs = static_cast<int32_t>(std::floor(newView + 0.5));
+                    scrollSubMs = newView - scrollTimeMs;
+                    scrollSubBase = scrollTimeMs;
+                    if(bgm && scrollTimeMs != static_cast<int32_t>(std::floor(view + 0.5))) seekMusicIfNeeded(scrollTimeMs);
                 }
                 else{
                     if(e.wheel.y < 0) scrollTimeMs = stepGrid(scrollTimeMs, -1);
@@ -2810,7 +3646,10 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                 int my = e.button.y;
 
                 // レーンの左の「SPD ○x」の枠を左クリック → その SPEED イベントの編集ウィンドウを開く
-                if(e.button.button == SDL_BUTTON_LEFT){
+                //   ・Shift を押しているとき → 範囲選択を始める（下の Shift + 左ドラッグへ）
+                //   ・範囲選択で選んでいる枠 → 選んだもの全部をドラッグで動かす（grabSelectionAt）
+                if(e.button.button == SDL_BUTTON_LEFT && (SDL_GetModState() & KMOD_SHIFT) == 0){
+                    if(countSelectedSpeed() > 0 && grabSelectionAt(mx, my)) continue;
                     int hit = -1;
                     for(const auto& h : speedLabelHits){
                         if(mx >= h.rect.x && mx < h.rect.x + h.rect.w && my >= h.rect.y && my < h.rect.y + h.rect.h){
@@ -2838,6 +3677,8 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                    tryStartWidthDrag(mx, my, effectivePixelsPerMs)){
                     continue;
                 }
+                // 掴んでいた SPEED は、ほかの所を押したら離す（Ctrl + 左クリックで線を押し直すと、また掴む）
+                if(e.button.button == SDL_BUTTON_LEFT || e.button.button == SDL_BUTTON_RIGHT) speedPickIndex = -1;
 
                 if(falseMode && mx >= laneX[0] - 20 && mx < laneX[0] + laneWidth * 6 &&
                    (e.button.button == SDL_BUTTON_LEFT || e.button.button == SDL_BUTTON_RIGHT)){
@@ -2846,7 +3687,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                     //   Ctrl を押しながらの左クリックでは、ノーツを置かない（1 回目のクリックで置かれないように）
                     if(e.button.button == SDL_BUTTON_LEFT && (SDL_GetModState() & KMOD_CTRL)){
                         if(e.button.clicks >= 2){
-                            const double rawT = scrollTimeMs + (judgeY - my) / effectivePixelsPerMs;
+                            const double rawT = (scrollTimeMs + scrollSubMs) + (judgeY - my) / effectivePixelsPerMs;
                             falsePlaceTime = std::max<int32_t>(0, snapToGrid(rawT));
                             for(int k = 0; k < FALSE_PLACE_DIV_COUNT; k++) if(FALSE_PLACE_DIVS[k] == gridDivisor) falsePlaceDiv = gridDivisor;
                             falsePlaceRequest = true;
@@ -2857,14 +3698,15 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                     // Shift + 左ドラッグ：false ノーツの範囲選択（四角の描き方はふつうのノーツと同じ）
                     if(e.button.button == SDL_BUTTON_LEFT && (SDL_GetModState() & KMOD_SHIFT)){
                         boxSelecting = true;
-                        boxStartTime = scrollTimeMs + (judgeY - my) / effectivePixelsPerMs;
+                        falseMultiLoaded = false;   // 選び直したら、まとめて変える値を読み込み直す
+                        boxStartTime = (scrollTimeMs + scrollSubMs) + (judgeY - my) / effectivePixelsPerMs;
                         boxStartX = mx;
                         boxNowX = mx;
                         boxNowY = my;
                         selectedFalseIndex = -1;
                         continue;
                     }
-                    const double rawTime = scrollTimeMs + (judgeY - my) / effectivePixelsPerMs;
+                    const double rawTime = (scrollTimeMs + scrollSubMs) + (judgeY - my) / effectivePixelsPerMs;
                     const double gridMs = localGridMs(rawTime);
                     int32_t snappedTime = snapToGrid(rawTime);
                     if(snappedTime < 0) snappedTime = 0;
@@ -2898,12 +3740,21 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                         if(hit >= 0){
                             // 範囲選択に入っていないものを押した → 範囲選択は外して、それだけを選ぶ
                             //   範囲選択に入っているものを押した → 選んだもの全部を一緒に動かす
-                            if(!fns[hit].selected) clearFalseSelection();
+                            //   帯の上の端だけを範囲選択したものの、つまみを押した → 帯の上の端を選んだもの全部の、消滅の時刻を一緒に動かす
+                            const bool endGroup = (kind == FHit::StripEnd) && fns[hit].endSelected;
+                            if(!fns[hit].selected && !endGroup) clearFalseSelection();
                             falseGroupOrigins.clear();
-                            if(fns[hit].selected){
+                            if(endGroup){
+                                for(size_t i = 0; i < fns.size(); i++){
+                                    if(!fns[i].endSelected || static_cast<int>(i) == hit) continue;
+                                    FalseOrigin o{i, fns[i].start, fns[i].end, {}};
+                                    falseGroupOrigins.push_back(o);
+                                }
+                            }
+                            else if(fns[hit].selected){
                                 for(size_t i = 0; i < fns.size(); i++){
                                     if(!fns[i].selected || static_cast<int>(i) == hit) continue;
-                                    FalseOrigin o{i, fns[i].start, fns[i].end, {}};
+                                    FalseOrigin o{i, fns[i].start, fns[i].end, {}, fns[i].x};
                                     for(const auto& c : fns[i].changes) o.changeTimes.push_back(c.time);
                                     falseGroupOrigins.push_back(o);
                                 }
@@ -2912,6 +3763,8 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                             falseDragOrigin = fns[hit];
                             falseDragAnchorTime = snappedTime;
                             falseDragAnchorY = my;
+                            falseDragAnchorX = mx;
+                            falseDragAnchorLane = laneAtX(mx);
                             if(kind == FHit::StripEnd)      dragMode = DragMode::ResizeFalseEnd;
                             else if(kind == FHit::LongTail) dragMode = DragMode::ResizeFalseLong;
                             else                            dragMode = DragMode::MoveFalse;
@@ -2963,7 +3816,8 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                 const bool shiftHeld = (SDL_GetModState() & KMOD_SHIFT) != 0;
                 if(shiftHeld && e.button.button == SDL_BUTTON_LEFT){
                     boxSelecting = true;
-                    boxStartTime = scrollTimeMs + (judgeY - my) / effectivePixelsPerMs;
+                    falseMultiLoaded = false;   // 選び直したら、まとめて変える値を読み込み直す
+                    boxStartTime = (scrollTimeMs + scrollSubMs) + (judgeY - my) / effectivePixelsPerMs;
                     boxStartX = mx;
                     boxNowX = mx;
                     boxNowY = my;
@@ -2990,22 +3844,49 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                     bool ctrlHeld = (mod & KMOD_CTRL) != 0;
 
                     auto& speedEvents = currentDiff().speedEvents;
+                    // 線の横の当たり：効くレーンの範囲の上（レーンの外＝左右の余白で押したときは、どのレーンの線でも当たる）
+                    const bool outsideLanes = mx < laneX[0] || mx >= laneX[5] + laneWidth;
+                    auto spanHit = [&](const EditorSpeedEvent& s){
+                        return outsideLanes || (mx >= laneX[s.lane] - 4 && mx <= laneX[s.lane + s.width - 1] + laneWidth + 4);
+                    };
 
                     if(ctrlHeld){
+                        // Ctrl + 左クリック：
+                        //   ・始まりの線 → 掴む。ノーツのように、左右でレーン・上下で時刻を動かす。◀ ▶ の矢印で幅を変える
+                        //   ・終わりの線 → ドラッグで変化にかける時間を変える（今まで通り）
+                        //   両方近いときは近い方。同じ位置（時間 0）のときは、線の上を押したら終わり、線の上〜下なら始まり
+                        int best = -1;
+                        bool bestEnd = false;
+                        int bestD = LINE_HIT_PX + 1;
                         for(size_t si = 0; si < speedEvents.size(); si++){
-                            int ey = judgeY - static_cast<int>((speedEvents[si].time + speedEvents[si].duration - scrollTimeMs) * effectivePixelsPerMs);
-                            if(std::abs(my - ey) <= LINE_HIT_PX){
-                                dragMode = DragMode::ResizeSpeedDuration;
-                                dragEventIndex = static_cast<int>(si);
-                                grabbedEventLine = true;
-                                break;
+                            if(!spanHit(speedEvents[si])) continue;
+                            const int ly = judgeY - static_cast<int>((speedEvents[si].time - (scrollTimeMs + scrollSubMs)) * effectivePixelsPerMs);
+                            const int ey = judgeY - static_cast<int>((speedEvents[si].time + speedEvents[si].duration - (scrollTimeMs + scrollSubMs)) * effectivePixelsPerMs);
+                            const int dE = std::abs(my - ey), dS = std::abs(my - ly);
+                            if(dE < bestD){ best = static_cast<int>(si); bestEnd = true; bestD = dE; }
+                            if(dS < bestD || (dS == bestD && best == static_cast<int>(si) && my >= ly)){
+                                best = static_cast<int>(si); bestEnd = false; bestD = dS;
                             }
+                        }
+                        if(best >= 0 && bestEnd){
+                            dragMode = DragMode::ResizeSpeedDuration;
+                            dragEventIndex = best;
+                            grabbedEventLine = true;
+                        }
+                        else if(best >= 0){
+                            dragMode = DragMode::MoveSpeedLane;
+                            dragEventIndex = best;
+                            speedPickIndex = best;
+                            speedLaneAnchor = std::clamp(laneAtX(mx), 0, 5);
+                            speedLaneOrigin = speedEvents[best].lane;
+                            grabbedEventLine = true;
                         }
                     }
 
                     if(!grabbedEventLine){
                         for(size_t si = 0; si < speedEvents.size(); si++){
-                            int ly = judgeY - static_cast<int>((speedEvents[si].time - scrollTimeMs) * effectivePixelsPerMs);
+                            if(!spanHit(speedEvents[si])) continue;
+                            int ly = judgeY - static_cast<int>((speedEvents[si].time - (scrollTimeMs + scrollSubMs)) * effectivePixelsPerMs);
                             if(std::abs(my - ly) <= LINE_HIT_PX){
                                 dragMode = DragMode::MoveSpeedEvent;
                                 dragEventIndex = static_cast<int>(si);
@@ -3026,7 +3907,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                     }
 
                     if(clickedLane >= 0){
-                        double rawTime = scrollTimeMs + (judgeY - my) / effectivePixelsPerMs;
+                        double rawTime = (scrollTimeMs + scrollSubMs) + (judgeY - my) / effectivePixelsPerMs;
 
                         double gridMs = localGridMs(rawTime);
                         int32_t snappedTime = snapToGrid(rawTime);
@@ -3077,6 +3958,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                                             o.lane = notesRef[i].lane;
                                             moveOrigins.push_back(o);
                                         }
+                                        collectSpeedOrigins();
                                         moveAnchorTime = snappedTime;
                                         moveAnchorLane = clickedLane;
                                         selectedNoteIndex = -1;
@@ -3154,7 +4036,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
             if(e.type == SDL_MOUSEMOTION && dragMode != DragMode::None){
 
                 int my = e.motion.y;
-                double rawTime = scrollTimeMs + (judgeY - my) / effectivePixelsPerMs;
+                double rawTime = (scrollTimeMs + scrollSubMs) + (judgeY - my) / effectivePixelsPerMs;
                 double gridMs = localGridMs(rawTime);
                 int32_t snappedTime = snapToGrid(rawTime);
                 if(snappedTime < 0) snappedTime = 0;
@@ -3196,15 +4078,30 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                     if(selectedFalseIndex >= 0 && selectedFalseIndex < static_cast<int>(fns.size())){
                         EditorFalseNote& f = fns[selectedFalseIndex];
                         const int32_t minLen = static_cast<int32_t>(std::max(1.0, gridMs));
-                        if(std::abs(e.motion.y - falseDragAnchorY) >= 3) falseDragMoved = true;   // 少しでも動かした → プレビューは開かない
+                        if(std::abs(e.motion.y - falseDragAnchorY) >= 3 || std::abs(e.motion.x - falseDragAnchorX) >= 3) falseDragMoved = true;   // 少しでも動かした → プレビューは開かない
                         if(dragMode == DragMode::MoveFalse){
-                            // 時刻だけ動かす（左右には動かさない。横の位置は TOOL の「横」で決める）
+                            // ふつうのノーツと同じように、上下で時刻・左右でレーン（1 レーンずつ）を動かす
                             //   掴んだときの値 ＋ ずれ量で毎回計算し直す。長さ・見た目の変更の時刻も一緒に動く
+                            //   範囲選択したものは全部一緒に動く。どれかがレーンの外に出るなら、そこで止める（並びは崩さない）
+                            //   小数の横の位置（TOOL の「横」で決めたもの）は、そのずれを保ったまま動く
                             int32_t dt = falseDragMoved ? snappedTime - falseDragAnchorTime : 0;
                             if(falseDragOrigin.start + dt < 0) dt = -falseDragOrigin.start;
                             for(const auto& o : falseGroupOrigins){   // 範囲選択したほかのものも、0ms より前に出ないように
                                 if(o.start + dt < 0) dt = -o.start;
                             }
+                            int dl = falseDragMoved ? laneAtX(e.motion.x) - falseDragAnchorLane : 0;
+                            {
+                                double lo = falseDragOrigin.x, hi = falseDragOrigin.x + f.width;
+                                for(const auto& o : falseGroupOrigins){
+                                    if(o.index >= fns.size()) continue;
+                                    lo = std::min(lo, o.x);
+                                    hi = std::max(hi, o.x + fns[o.index].width);
+                                }
+                                const int dlMin = static_cast<int>(std::ceil(-lo - 1e-9));
+                                const int dlMax = static_cast<int>(std::floor(6.0 - hi + 1e-9));
+                                dl = (dlMin <= dlMax) ? std::clamp(dl, dlMin, dlMax) : 0;
+                            }
+                            f.x     = falseDragOrigin.x + dl;
                             f.start = falseDragOrigin.start + dt;
                             f.end   = falseDragOrigin.end + dt;
                             for(size_t c = 0; c < f.changes.size() && c < falseDragOrigin.changes.size(); c++){
@@ -3213,6 +4110,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                             for(const auto& o : falseGroupOrigins){
                                 if(o.index >= fns.size()) continue;
                                 EditorFalseNote& g = fns[o.index];
+                                g.x     = o.x + dl;
                                 g.start = o.start + dt;
                                 g.end   = o.end + dt;
                                 for(size_t c = 0; c < g.changes.size() && c < o.changeTimes.size(); c++) g.changes[c].time = o.changeTimes[c] + dt;
@@ -3254,6 +4152,15 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                         speedEvents[dragEventIndex].time = snappedTime;
                     }
                 }
+                else if(dragMode == DragMode::MoveSpeedLane){
+                    // Ctrl + 左クリックで掴んだ SPEED：上下で時刻、左右でレーン（幅はそのまま、はみ出さない）
+                    auto& speedEvents = currentDiff().speedEvents;
+                    if(dragEventIndex >= 0 && dragEventIndex < static_cast<int>(speedEvents.size())){
+                        auto& ev = speedEvents[dragEventIndex];
+                        ev.time = std::max<int32_t>(0, snappedTime);
+                        ev.lane = std::clamp(speedLaneOrigin + laneAtX(e.motion.x) - speedLaneAnchor, 0, 6 - ev.width);
+                    }
+                }
                 else if(dragMode == DragMode::MoveBpmEvent){
                     auto& bpmEvents = currentDiff().bpmEvents;
                     if(dragEventIndex >= 0 && dragEventIndex < static_cast<int>(bpmEvents.size())){
@@ -3282,6 +4189,9 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                         dl = std::clamp(dl, -o.lane, (6 - w) - o.lane);
                         if(o.time + dt < 0) dt = -o.time;                       // 0ms より前には出さない
                     }
+                    for(const auto& o : speedMoveOrigins){
+                        if(o.time + dt < 0) dt = -o.time;                       // SPEED も 0ms より前には出さない
+                    }
                     const int32_t minDuration = static_cast<int32_t>(std::max(1.0, gridMs));
                     for(const auto& o : tailOrigins){
                         if(o.index >= notes.size()) continue;
@@ -3299,6 +4209,11 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                     for(const auto& o : tailOrigins){
                         if(o.index >= notes.size()) continue;
                         notes[o.index].duration = o.duration + dt;
+                    }
+                    auto& evs = currentDiff().speedEvents;
+                    for(const auto& o : speedMoveOrigins){
+                        if(o.index >= evs.size()) continue;
+                        evs[o.index].time = std::max<int32_t>(0, o.time + dt);
                     }
                 }
             }
@@ -3320,9 +4235,34 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                     std::stable_sort(currentDiff().speedEvents.begin(), currentDiff().speedEvents.end(),
                         [](const EditorSpeedEvent& a, const EditorSpeedEvent& b){ return a.time < b.time; });
                 }
+                else if(dragMode == DragMode::MoveSpeedLane){
+                    // 時刻の順に並べ直し、掴んでいる SPEED の番号を付け直す（幅の矢印をそのまま出しておく）
+                    auto& evs = currentDiff().speedEvents;
+                    if(dragEventIndex >= 0 && dragEventIndex < static_cast<int>(evs.size())){
+                        std::vector<size_t> order(evs.size());
+                        for(size_t k = 0; k < order.size(); k++) order[k] = k;
+                        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b){ return evs[a].time < evs[b].time; });
+                        std::vector<EditorSpeedEvent> sorted;
+                        sorted.reserve(evs.size());
+                        for(size_t k = 0; k < order.size(); k++){
+                            if(static_cast<int>(order[k]) == dragEventIndex) speedPickIndex = static_cast<int>(k);
+                            sorted.push_back(evs[order[k]]);
+                        }
+                        evs = std::move(sorted);
+                    }
+                    speedEditOpen = false;   // 番号が変わるので、SPEED の編集ウィンドウは閉じる
+                    speedEditIndex = -1;
+                }
                 else if(dragMode == DragMode::MoveBpmEvent){
                     std::sort(currentDiff().bpmEvents.begin(), currentDiff().bpmEvents.end(),
                         [](const EditorBpmEvent& a, const EditorBpmEvent& b){ return a.time < b.time; });
+                }
+                else if(dragMode == DragMode::MoveSelection && !speedMoveOrigins.empty()){
+                    // 動かした SPEED を時刻の順に並べ直す（番号が変わるので、SPEED の編集ウィンドウは閉じる）
+                    std::stable_sort(currentDiff().speedEvents.begin(), currentDiff().speedEvents.end(),
+                        [](const EditorSpeedEvent& a, const EditorSpeedEvent& b){ return a.time < b.time; });
+                    speedEditOpen = false;
+                    speedEditIndex = -1;
                 }
 
                 // 範囲選択を終えた → 何か選べていたら、離した位置にメニューを出す
@@ -3340,6 +4280,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                 boxSelecting = false;
                 moveOrigins.clear();
                 tailOrigins.clear();
+                speedMoveOrigins.clear();
                 dragMode = DragMode::None;
                 dragNoteIndex = -1;
                 dragEventIndex = -1;
@@ -3431,6 +4372,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
         });
 
         //ImGuiフレーム
+        if(scrollTimeMs != scrollSubBase){ scrollSubMs = 0.0; scrollSubBase = scrollTimeMs; }   // 操作で動いた → 細かいずれは無し
         ImGui_ImplSDLRenderer2_NewFrame();
         ImGui_ImplSDL2_NewFrame();
         ImGui::NewFrame();
@@ -3526,13 +4468,27 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
 
             // ----- A_SPEED / B_SPEED（同じ形の入力。追加するときに A か B かを付ける） -----
             //   同じ時刻・同じ種類のイベントがもうあれば、新しく作らずに上書きする（重なって見えなくなるのを防ぐ）
-            auto speedInputs = [&](bool isB, double& target, int& easing, int& duration){
+            auto speedInputs = [&](bool isB, double& target, int& easing, EaseCurve& curve, int& duration){
                 const char* sfx = isB ? "##ctxB" : "##ctxA";
                 const SDL_Color c = speedEventColor(isB);
                 ImGui::TextColored(ImVec4(c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, 1.0f), "%s", speedEventName(isB));
                 if(isB) ImGui::TextDisabled("ノーツが動く速さ（A_SPEED と同じ値の感覚。1.8 = ふつう、0 = 止まる）");
                 ImGui::InputDouble((std::string("目標の速度") + sfx).c_str(), &target, 0.1, 1.0, "%.2f");
-                editorui::easingPicker((std::string("イージング") + sfx).c_str(), easing);   // クリックでカードのウィンドウ
+                {
+                    // EASING のウィンドウのプレビュー：これから足すイベント（同じ時刻・同じ種類があれば、それを置きかえる）
+                    editorui::EasePreview pv;
+                    pv.notes = &currentDiff().notes;
+                    pv.events = &currentDiff().speedEvents;
+                    const auto& evs0 = currentDiff().speedEvents;
+                    for(size_t i = 0; i < evs0.size(); i++){
+                        if(evs0[i].time == eventMenuTime && evs0[i].isB == isB){ pv.selfIndex = static_cast<int>(i); break; }
+                    }
+                    pv.self.time = eventMenuTime;
+                    pv.self.target = target;
+                    pv.self.duration = duration;
+                    pv.self.isB = isB;
+                    editorui::easingPicker((std::string("イージング") + sfx).c_str(), easing, curve, &pv);   // クリックで EASING のウィンドウ
+                }
                 ImGui::InputInt((std::string("変化にかける時間(ms)") + sfx).c_str(), &duration, 10, 100);
                 if(duration < 0) duration = 0;
                 if(ImGui::Button((std::string(speedEventName(isB)) + " を追加" + sfx).c_str(), ImVec2(200.0f, 0.0f))){
@@ -3542,6 +4498,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                     ev.time = eventMenuTime;
                     ev.target = target;
                     ev.easing = easing;
+                    if(easing == EASE_CUSTOM) ev.curve = curve;
                     ev.duration = duration;
                     ev.isB = isB;
                     if(it != evs.end()) *it = ev;
@@ -3550,9 +4507,9 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                     ImGui::CloseCurrentPopup();
                 }
             };
-            speedInputs(false, eventMenuSpeed, eventMenuSpeedEasing, eventMenuSpeedDuration);
+            speedInputs(false, eventMenuSpeed, eventMenuSpeedEasing, eventMenuSpeedCurve, eventMenuSpeedDuration);
             ImGui::Separator();
-            speedInputs(true, eventMenuBSpeed, eventMenuBSpeedEasing, eventMenuBSpeedDuration);   // SPEED の下に B_SPEED
+            speedInputs(true, eventMenuBSpeed, eventMenuBSpeedEasing, eventMenuBSpeedCurve, eventMenuBSpeedDuration);   // SPEED の下に B_SPEED
 
             ImGui::Separator();
 
@@ -3712,11 +4669,14 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                     // 上：小さな図（下が先頭のノーツ）
                     const float textH = 54.0f;
                     editorui::drawBlueprintPreview(dl, ImVec2(c0.x + 10.0f, c0.y + 10.0f), ImVec2(c1.x - 10.0f, c1.y - textH),
-                                                   bp.notes, bp.lengthMs);
+                                                   bp.notes, bp.lengthMs, bp.speedEvents, bp.falseNotes);
                     // 下：番号・時刻・中身
                     char line1[64], line2[64];
                     std::snprintf(line1, sizeof(line1), "#%zu  %s%s", i + 1, bp.copiedAt.c_str(), front ? " 最前" : "");
-                    std::snprintf(line2, sizeof(line2), "%zu 個 / %d ms", bp.notes.size(), bp.lengthMs);
+                    if(!bp.falseNotes.empty() && bp.notes.empty() && bp.speedEvents.empty())
+                        std::snprintf(line2, sizeof(line2), "false %zu 個 / %d ms", bp.falseNotes.size(), bp.lengthMs);
+                    else if(bp.speedEvents.empty()) std::snprintf(line2, sizeof(line2), "%zu 個 / %d ms", bp.notes.size(), bp.lengthMs);
+                    else std::snprintf(line2, sizeof(line2), "%zu 個 + SPD %zu / %d ms", bp.notes.size(), bp.speedEvents.size(), bp.lengthMs);
                     ImFont* f = ImGui::GetFont();
                     dl->AddText(f, 16.0f, ImVec2(c0.x + 10.0f, c1.y - textH + 6.0f),
                                 front ? IM_COL32(0, 255, 255, 255) : IM_COL32(235, 235, 245, 255), line1);
@@ -3784,9 +4744,25 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                 ImGui::PushItemWidth(200.0f);
                 ImGui::InputInt("時刻(ms)##spedit", &ev.time, 1, 10);
                 ImGui::InputDouble("目標の速度##spedit", &ev.target, 0.1, 1.0, "%.2f");
-                editorui::easingPicker("イージング##spedit", ev.easing);   // クリックでカードのウィンドウ
+                {
+                    editorui::EasePreview pv;   // EASING のウィンドウのプレビュー：このイベント
+                    pv.notes = &currentDiff().notes;
+                    pv.events = &evs;
+                    pv.selfIndex = speedEditIndex;
+                    pv.self = ev;
+                    editorui::easingPicker("イージング##spedit", ev.easing, ev.curve, &pv);   // クリックで EASING のウィンドウ
+                }
                 ImGui::InputInt("変化にかける時間(ms)##spedit", &ev.duration, 10, 100);
                 if(ev.duration < 0) ev.duration = 0;
+                // 効くレーン（1〜6 で表示）。Ctrl + 左クリックで線を掴んで、ノーツのように動かす・◀ ▶ で幅を変えることもできる
+                {
+                    int left = ev.lane + 1;
+                    ImGui::SliderInt("効くレーン（左端）##spedit", &left, 1, 6);
+                    ev.lane = std::clamp(left - 1, 0, 5);
+                    ImGui::SliderInt("効くレーンの数##spedit", &ev.width, 1, 6);
+                    ev.width = std::clamp(ev.width, 1, 6 - ev.lane);
+                    if(ImGui::SmallButton("全部のレーンにする##spedit")){ ev.lane = 0; ev.width = 6; }
+                }
                 ImGui::PopItemWidth();
                 ImGui::Separator();
                 if(ImGui::Button("削除##spedit", ImVec2(120.0f, 0.0f))){
@@ -3867,13 +4843,13 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                 ImGui::InvisibleButton("##fpcanvas", canvas);
                 {
                     const TempoMap tm = currentTempoMap();
-                    EditorScroll sc;
-                    sc.build(currentDiff().speedEvents);
+                    std::array<EditorScroll, 6> scs;   // レーンごと（そのレーンに効く速度イベントで）
+                    for(int l = 0; l < 6; l++) scs[l].build(currentDiff().speedEvents, l);
                     std::vector<EditorFalseNote> pv = fns;   // ロングの帯の長さを、今の BPM・スピードで計算して入れたもの
-                    for(auto& f : pv) f.longPx = falseLongPx(f, tm, sc);
+                    for(auto& f : pv) f.longPx = falseLongPx(f, tm, scs[falseSpeedLane(f)]);
                     editorui::drawFalsePreview(ImGui::GetWindowDrawList(), c0, canvas, pv, falsePreviewSet,
                                                falsePreviewShowAll, t, falsePreviewTiltDeg,
-                                               [&](const EditorFalseNote& f, double tt){ return falseBaseHeight(f, tt, tm, sc); });
+                                               [&](const EditorFalseNote& f, double tt){ return falseBaseHeight(f, tt, tm, scs[falseSpeedLane(f)]); });
                 }
 
                 // 進み具合のバー
@@ -3918,6 +4894,8 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
             falsePlaceOpen = true;
             falsePlaceRequest = false;
             falsePlaceDrag = -1;
+            falsePlaceBoxing = false;
+            falsePlaceGroupDrag = false;
         }
         if(falsePlaceOpen && !falseMode) falsePlaceOpen = false;
         if(falsePlaceOpen){
@@ -3943,9 +4921,12 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
 
             ImGui::TextColored(ImVec4(1.0f, 0.47f, 0.78f, 1.0f), "FALSE ノーツの配置   出現 %d ms", static_cast<int>(falsePlaceTime));
             ImGui::Separator();
-            ImGui::RadioButton("スナップ##fpl", &falsePlaceMode, 1);
+            ImGui::RadioButton("スナップ描画##fpl", &falsePlaceMode, 1);
             ImGui::SameLine();
-            ImGui::RadioButton("px 固定##fpl", &falsePlaceMode, 0);
+            ImGui::RadioButton("px 描画##fpl", &falsePlaceMode, 0);
+            ImGui::SameLine();
+            ImGui::RadioButton("平面描画##fpl", &falsePlaceMode, 2);
+            if(ImGui::IsItemHovered()) ImGui::SetTooltip("px 描画と同じく高さ(px)で置くが、レーンを傾けても潰れない（遠近を付けずに描く）");
             if(falsePlaceMode == 1){
                 ImGui::SameLine(0.0f, 20.0f);
                 int di = 0;
@@ -3977,8 +4958,8 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                 }
                 else{
                     const float notches = (w > 0.0f) ? 1.0f : -1.0f;
-                    if(snapView) falsePlaceBaseBeat = std::max(0.0f, falsePlaceBaseBeat + notches * static_cast<float>(stepBeats));
-                    else         falsePlaceBasePx   = std::max(0.0f, falsePlaceBasePx + notches * 50.0f);
+                    if(snapView) falsePlaceBaseBeat = std::clamp(falsePlaceBaseBeat + notches * static_cast<float>(stepBeats), -FALSE_PLACE_NEG_BEATS, 256.0f);
+                    else         falsePlaceBasePx   = std::clamp(falsePlaceBasePx + notches * 50.0f, static_cast<float>(editorui::FALSE_PX_MIN), 20000.0f);
                 }
             }
             if(snapView) falsePlaceBaseBeat = static_cast<float>(std::round(falsePlaceBaseBeat / stepBeats) * stepBeats);   // 分を変えても線の上にそろえる
@@ -3996,6 +4977,14 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
             auto heightOfBeats = [&](double beats){ return sc.heightAt(timeOfBeats(beats), T); };
             // 高さ(px) → 何拍先か（スナップの図に px 固定のノーツを描くため。1/64 拍ずつ探す）
             auto beatsOfHeight = [&](double h) -> double{
+                if(h < 0.0){   // 判定ラインより下：前へ探す
+                    double prevB = 0.0;
+                    for(double bb = -1.0 / 64.0; bb >= -64.0; bb -= 1.0 / 64.0){
+                        if(heightOfBeats(bb) <= h) return bb;
+                        prevB = bb;
+                    }
+                    return prevB;
+                }
                 double prev = 0.0;
                 for(double bb = 0.0; bb <= 256.0; bb += 1.0 / 64.0){
                     const double hh = heightOfBeats(bb);
@@ -4013,8 +5002,10 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                 return falseBaseHeight(f, T, tm, sc);
             };
             // マウスの y → 置く値（スナップ：一番近い線のマス、px 固定：10px ごと）
-            auto snapCountOfY = [&](float y){ return std::max(0, static_cast<int>(std::lround(unitOfY(y) / stepBeats))); };
-            auto pxOfY = [&](float y){ return std::clamp(std::round(unitOfY(y) / 10.0) * 10.0, 0.0, 20000.0); };
+            auto snapCountOfY = [&](float y){
+                return std::clamp(static_cast<int>(std::lround(unitOfY(y) / stepBeats)), -FALSE_PLACE_COUNT_MAX, FALSE_PLACE_COUNT_MAX);
+            };
+            auto pxOfY = [&](float y){ return std::clamp(std::round(unitOfY(y) / 10.0) * 10.0, editorui::FALSE_PX_MIN, 20000.0); };
 
             auto laneOfMouse = [&](float mxp, int width){
                 const int lane = static_cast<int>(std::floor((mxp - laneL) / laneW));
@@ -4042,8 +5033,34 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
             };
 
             const ImVec2 mouse = ImGui::GetIO().MousePos;
-            if(ImGui::IsItemClicked(ImGuiMouseButton_Left)){
-                const int h = hitNote(mouse);
+            // この時刻に出る false ノーツで、範囲選択で選ばれているものの数
+            auto placeSelectedCount = [&](){
+                int c = 0;
+                for(const auto& f : fns) if(f.selected && f.start == falsePlaceTime) c++;
+                return c;
+            };
+            const bool shiftDown = ImGui::GetIO().KeyShift;
+            const int clickHit = ImGui::IsItemClicked(ImGuiMouseButton_Left) ? hitNote(mouse) : -1;
+            if(ImGui::IsItemClicked(ImGuiMouseButton_Left) && shiftDown){
+                // Shift + 左ドラッグ：範囲選択を始める（離したときに、四角に入ったものを選ぶ）
+                clearFalseSelection();
+                selectedFalseIndex = -1;
+                falsePlaceBoxing = true;
+                falsePlaceBoxStart = mouse;
+            }
+            else if(ImGui::IsItemClicked(ImGuiMouseButton_Left) && clickHit >= 0 && fns[clickHit].selected && placeSelectedCount() >= 2){
+                // 選んでいるものを掴んだ → 選んだもの全部を、横（レーン）・縦にまとめて動かす
+                falsePlaceGroupDrag = true;
+                falsePlaceOrigins.clear();
+                for(size_t i = 0; i < fns.size(); i++){
+                    if(fns[i].selected && fns[i].start == falsePlaceTime) falsePlaceOrigins.push_back({i, fns[i].x, noteUnit(fns[i])});
+                }
+                falsePlaceAnchorX = mouse.x;
+                falsePlaceAnchorUnit = unitOfY(mouse.y);
+                falsePlaceDrag = -1;
+            }
+            else if(ImGui::IsItemClicked(ImGuiMouseButton_Left)){
+                const int h = clickHit;
                 clearFalseSelection();
                 if(h >= 0){
                     selectedFalseIndex = h;
@@ -4083,6 +5100,60 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                 falsePlaceDrag = -1;
             }
 
+            // 範囲選択：離したときに、ヘッドが四角と重なっているもの（この時刻に出るもの）を選ぶ
+            if(falsePlaceBoxing && !ImGui::IsMouseDown(ImGuiMouseButton_Left)){
+                const float bx0 = std::min(falsePlaceBoxStart.x, mouse.x), bx1 = std::max(falsePlaceBoxStart.x, mouse.x);
+                const float by0 = std::min(falsePlaceBoxStart.y, mouse.y), by1 = std::max(falsePlaceBoxStart.y, mouse.y);
+                int picked = 0, last = -1;
+                for(size_t i = 0; i < fns.size(); i++){
+                    EditorFalseNote& f = fns[i];
+                    if(f.start != falsePlaceTime) continue;
+                    const float y = yOfUnit(noteUnit(f));
+                    const float x0 = laneL + static_cast<float>(f.x) * laneW, x1 = x0 + laneW * f.width;
+                    if(x1 >= bx0 && x0 <= bx1 && y + 5.0f >= by0 && y - 5.0f <= by1){
+                        f.selected = true;
+                        picked++;
+                        last = static_cast<int>(i);
+                    }
+                }
+                selectedFalseIndex = (picked == 1) ? last : -1;   // 1 個だけなら、そのまま NOTE で直せるように
+                falsePlaceBoxing = false;
+            }
+
+            // まとめて動かす：横はレーン 1 つずつ、縦はスナップの 1 マス（px 固定なら 10px）ずつ。
+            //   はみ出すものが出ないよう、ずれ量を全体で制限する（形がくずれない）
+            if(falsePlaceGroupDrag){
+                if(!ImGui::IsMouseDown(ImGuiMouseButton_Left)){
+                    falsePlaceGroupDrag = false;
+                    falsePlaceOrigins.clear();
+                }
+                else{
+                    double dLane = std::round((mouse.x - falsePlaceAnchorX) / laneW);
+                    const double rawD = unitOfY(std::clamp(mouse.y, topY, bottomY)) - falsePlaceAnchorUnit;
+                    double dUnit = snapView ? std::round(rawD / stepBeats) * stepBeats : std::round(rawD / 10.0) * 10.0;
+                    for(const auto& o : falsePlaceOrigins){
+                        if(o.index >= fns.size()) continue;
+                        const int w = std::clamp(fns[o.index].width, 1, 6);
+                        dLane = std::clamp(dLane, -o.x, static_cast<double>(6 - w) - o.x);
+                        if(!snapView && o.unit + dUnit < editorui::FALSE_PX_MIN) dUnit = editorui::FALSE_PX_MIN - o.unit;   // px 固定はマイナス（判定ラインより下）も可。下の限りまで
+                    }
+                    for(const auto& o : falsePlaceOrigins){
+                        if(o.index >= fns.size()) continue;
+                        EditorFalseNote& f = fns[o.index];
+                        f.x = o.x + dLane;
+                        const double u = snapView ? o.unit + dUnit : std::max(editorui::FALSE_PX_MIN, o.unit + dUnit);
+                        f.posMode = falsePlaceMode;
+                        if(snapView){
+                            f.aheadDiv = falsePlaceDiv;
+                            f.aheadCount = std::clamp(static_cast<int>(std::lround(u / stepBeats)), -FALSE_PLACE_COUNT_MAX, FALSE_PLACE_COUNT_MAX);
+                        }
+                        else{
+                            f.y = std::clamp(std::round(u), editorui::FALSE_PX_MIN, 20000.0);
+                        }
+                    }
+                }
+            }
+
             // ----- 図を描く（譜面エディタのレーンと同じ色） -----
             {
                 ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -4096,7 +5167,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                 const float fsz = ImGui::GetFontSize() * 0.8f;
                 if(snapView){
                     // 線：1 マスごと。4 分（拍の頭）の線は太く明るく、文字は「n 拍」、間の線は「+k/分」
-                    const int kFirst = std::max(0, static_cast<int>(std::floor(falsePlaceBaseBeat / stepBeats)));
+                    const int kFirst = static_cast<int>(std::floor(falsePlaceBaseBeat / stepBeats));
                     const int kLast  = static_cast<int>(std::ceil((falsePlaceBaseBeat + falsePlaceRangeBeats) / stepBeats)) + 1;
                     const float stepPx = static_cast<float>(stepBeats) * perUnit;
                     const int perBeat = std::max(1, falsePlaceDiv / 4);
@@ -4113,14 +5184,15 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                             dl->AddText(ImGui::GetFont(), fsz, ImVec2(c0.x + 4.0f, y - fsz * 0.5f), IM_COL32(230, 230, 250, 255), t);
                         }
                         else if(stepPx >= fsz + 2.0f){
-                            std::snprintf(t, sizeof(t), "+%d/%d", k % perBeat, falsePlaceDiv);
+                            std::snprintf(t, sizeof(t), "+%d/%d", ((k % perBeat) + perBeat) % perBeat, falsePlaceDiv);
                             dl->AddText(ImGui::GetFont(), fsz, ImVec2(c0.x + 10.0f, y - fsz * 0.5f), IM_COL32(150, 150, 180, 255), t);
                         }
                     }
                 }
                 else{
                     const int v0 = static_cast<int>(std::ceil(falsePlaceBasePx / 50.0f)) * 50;
-                    for(int v = std::max(50, v0); v <= static_cast<int>(falsePlaceBasePx + falsePlaceRangePx) + 50; v += 50){
+                    for(int v = v0; v <= static_cast<int>(falsePlaceBasePx + falsePlaceRangePx) + 50; v += 50){
+                        if(v == 0) continue;   // 0 は判定ライン（別に描く）
                         const float y = yOfUnit(v);
                         const bool big = v % 250 == 0;
                         if(!big && 50.0f * perUnit < 4.0f) continue;
@@ -4150,7 +5222,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                     const float y = yOfUnit(noteUnit(f));
                     const float x0 = laneL + static_cast<float>(f.x) * laneW + 3.0f, x1 = x0 + laneW * f.width - 6.0f;
                     const SDL_Color c = editorui::noteColor(f.type);
-                    const bool otherMode = (f.posMode != falsePlaceMode);   // 今の図と違う決め方のノーツは薄く
+                    const bool otherMode = ((f.posMode == 1) != snapView);   // 今の図と違う決め方（スナップと px）のノーツは薄く
                     const int al = otherMode ? 110 : 255;
                     if(f.isLong && f.longCount > 0){   // ロングの形の帯（スナップの図は拍、px 固定の図は px で）
                         const double top = snapView ? noteUnit(f) + f.longCount * 4.0 / std::max(1, f.longDiv)
@@ -4169,7 +5241,13 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                 }
 
                 // マウスの所に、置く位置の目安（スナップは一番近い線の上）
-                if(hovered && falsePlaceDrag < 0 && hitNote(mouse) < 0){
+                if(falsePlaceBoxing){
+                    const ImVec2 a(std::min(falsePlaceBoxStart.x, mouse.x), std::min(falsePlaceBoxStart.y, mouse.y));
+                    const ImVec2 b(std::max(falsePlaceBoxStart.x, mouse.x), std::max(falsePlaceBoxStart.y, mouse.y));
+                    dl->AddRectFilled(a, b, IM_COL32(0, 200, 255, 40));
+                    dl->AddRect(a, b, IM_COL32(0, 255, 255, 255), 0.0f, 0, 1.5f);
+                }
+                if(hovered && falsePlaceDrag < 0 && !falsePlaceBoxing && !falsePlaceGroupDrag && !shiftDown && hitNote(mouse) < 0){
                     const int w = std::clamp(falseTool.width, 1, 6);
                     const float x0 = laneL + laneOfMouse(mouse.x, w) * laneW + 3.0f, x1 = x0 + laneW * w - 6.0f;
                     const float gy = snapView ? yOfUnit(snapCountOfY(mouse.y) * stepBeats) : yOfUnit(pxOfY(mouse.y));
@@ -4193,11 +5271,15 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
             else{
                 ImGui::TextDisabled("クリックで置く（見た目はパレット、ほかは TOOL）");
             }
+            if(placeSelectedCount() >= 2) ImGui::TextColored(ImVec4(0.0f, 0.86f, 1.0f, 1.0f), "%d 個を選択中（ドラッグでまとめて動かす / Delete で消す）", placeSelectedCount());
             ImGui::TextDisabled("ドラッグで動かす / 右クリックで消す");
+            ImGui::TextDisabled("Shift + ドラッグで範囲選択 → 選んだものをドラッグで、まとめて動かす");
             ImGui::TextDisabled("ホイールで上下に動かす / Ctrl + ホイールで拡大・縮小");
             if(ImGui::Button("閉じる##fpl", ImVec2(120.0f, 0.0f))){
                 falsePlaceOpen = false;
                 falsePlaceDrag = -1;
+                falsePlaceBoxing = false;
+                falsePlaceGroupDrag = false;
             }
             ImGui::End();
         }
@@ -4243,7 +5325,8 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                 ImGui::CloseCurrentPopup();
             }
 
-            ImGui::Text("%d 個を選択中", selCount);
+            if(countSelectedSpeed() > 0) ImGui::Text("%d 個を選択中（SPEED %d 個）", selCount, countSelectedSpeed());
+            else ImGui::Text("%d 個を選択中", selCount);
             if(tailCount > 0) ImGui::TextDisabled("ロングの終端 %d 個（ドラッグで長さを変更）", tailCount);
             ImGui::Separator();
 
@@ -4265,6 +5348,29 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
             if(opButton("左右反転", "Ctrl+R", true))               mirrorSelection();
             if(opButton("削除",     "Delete", true))               deleteSelection();
 
+            // ノーツの種類をまとめて変える（パレットと同じ 5 マス）
+            //   ロング → ロング：長さはそのまま　ふつう → ロング：TOOL の「長さ」のロングになる　→ ふつう：長さを無くす
+            ImGui::Separator();
+            ImGui::TextColored(ImVec4(0.0f, 0.86f, 1.0f, 1.0f), "ノーツの種類を変える");
+            {
+                const int picked = editorui::paletteMiniRow("selmenu");
+                if(picked >= 0){
+                    const editorui::PaletteItem& pi = editorui::PALETTE[picked];
+                    for(auto& n : currentDiff().notes){
+                        if(!n.selected) continue;
+                        n.noteTypeInt = pi.type;
+                        if(!pi.isLong){
+                            n.duration = 0;
+                            n.tailSelected = false;
+                        }
+                        else if(n.duration <= 0){
+                            n.duration = std::max<int32_t>(1, toolDurationMs);
+                        }
+                    }
+                }
+            }
+            ImGui::TextDisabled("ロングにするとき、ふつうのノーツは TOOL の長さになります");
+
             ImGui::Separator();
             if(ImGui::Button("選択解除", ImVec2(200.0f, 0.0f))){
                 clearSelection();
@@ -4273,6 +5379,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
 
             ImGui::TextDisabled("貼り付けは判定ラインの位置に入ります（最前のブループリント）");
             ImGui::TextDisabled("選んだノーツはドラッグでまとめて移動");
+            ImGui::TextDisabled("SPEED の枠も Shift+ドラッグで囲むと一緒に選べます（左右反転では変わりません）");
             ImGui::TextDisabled("選んだノーツを右クリックで再表示");
             ImGui::TextDisabled("選んだもの以外をクリックで選択解除");
 
@@ -4314,8 +5421,8 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
             ImGui::SliderInt(("幅（レーン数）##" + sfx).c_str(), &f.width, 1, 6);
             f.x = std::clamp(f.x, -6.0, 12.0);   // 画面の外から入ってくる演出もできるよう、少しはみ出せる
             {
-                const char* posNames[] = {"px 固定", "スナップ（何分先）"};
-                ImGui::Combo(("縦の決め方##" + sfx).c_str(), &f.posMode, posNames, 2);
+                const char* posNames[] = {"px 描画", "スナップ描画（何分先）", "平面描画（px・傾けても潰れない）"};
+                ImGui::Combo(("縦の決め方##" + sfx).c_str(), &f.posMode, posNames, 3);
             }
             if(f.posMode == 1){
                 int di = 0;
@@ -4327,7 +5434,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                     f.aheadCount = static_cast<int>(std::lround(beats * f.aheadDiv / 4.0));
                 }
                 ImGui::InputInt(("何マス先##" + sfx).c_str(), &f.aheadCount, 1, 4);
-                f.aheadCount = std::clamp(f.aheadCount, 0, 1024);
+                f.aheadCount = std::clamp(f.aheadCount, -FALSE_PLACE_COUNT_MAX, FALSE_PLACE_COUNT_MAX);
                 if(sfx == "fn"){
                     const int32_t ms = falseAheadMs(f, currentTempoMap());
                     ImGui::TextDisabled("= %d ms 先のノーツの位置（出現の瞬間）に出る", static_cast<int>(ms));
@@ -4338,7 +5445,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
             }
             else{
                 editorui::heightPicker(("高さ (px)##" + sfx).c_str(), f);   // クリックで高さのウィンドウ
-                ImGui::TextDisabled("高さ = 判定ラインから上へ（0 = 判定ライン）");
+                ImGui::TextDisabled("高さ = 判定ラインから上へ（0 = 判定ライン、マイナス = 判定ラインより下）");
             }
             if(sfx == "fn" && ImGui::Button(("配置のウィンドウを開く##" + sfx).c_str())){
                 falsePlaceTime = f.start;
@@ -4378,7 +5485,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                     f.longCount = std::max(1, static_cast<int>(std::lround(beats * f.longDiv / 4.0)));
                 }
                 ImGui::InputInt(("ロングの何マス##" + sfx).c_str(), &f.longCount, 1, 4);
-                f.longCount = std::clamp(f.longCount, 1, 1024);
+                f.longCount = std::clamp(f.longCount, 1, FALSE_PLACE_COUNT_MAX);
                 ImGui::TextDisabled("ふつうのロングと同じ長さ（4 分 × 1 = 4 分のロング）");
                 ImGui::TextDisabled("譜面の上で終端をドラッグしても変えられる");
             }
@@ -4388,6 +5495,13 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
         if(falseMode){
             ImGui::TextColored(ImVec4(1.0f, 0.47f, 0.78f, 1.0f), "今から置く false ノーツ");
             ImGui::PushItemWidth(170.0f);
+            // タイミングのスナップ（出現・消滅の時刻をそろえる間隔）。ふつうの編集の「スナップ（分）」と同じ値を使う
+            {
+                int gi = 0;
+                for(int k = 0; k < FALSE_PLACE_DIV_COUNT; k++) if(FALSE_PLACE_DIVS[k] == gridDivisor) gi = k;
+                if(ImGui::Combo("スナップ（分）##ft", &gi, FALSE_PLACE_DIV_NAMES, FALSE_PLACE_DIV_COUNT)) gridDivisor = FALSE_PLACE_DIVS[gi];
+                ImGui::TextDisabled("出現・消滅の時刻のスナップ（ふつうの編集と共通）");
+            }
             falseSection("長さ");
             ImGui::InputInt("長さ (ms)##ft", &falseToolLengthMs, 10, 100);
             falseToolLengthMs = std::max(1, falseToolLengthMs);
@@ -4399,7 +5513,9 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
             ImGui::Separator();
             ImGui::TextDisabled("左:置く/選ぶ/上下に動かす 右:消す");
             ImGui::TextDisabled("Shift+ドラッグ:範囲選択 Delete:消す");
+            ImGui::TextDisabled("Ctrl+C:コピー Ctrl+V:判定ラインの位置に貼り付け");
             ImGui::TextDisabled("左の細い帯の上の端:消滅の時刻");
+            ImGui::TextDisabled("帯の上の端だけを範囲選択→ドラッグ:まとめて消滅の時刻");
             ImGui::TextDisabled("ロングの終端:長さ ヘッドをクリック:プレビュー");
             ImGui::TextDisabled("Ctrl+N：ふつうの編集に戻る");
         }
@@ -4526,12 +5642,15 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                 if(bgm) Mix_HaltMusic();
                 isPlaying = false;
                 musicNeedsStart = true;
+                audioStartDelayMs = 0;
             }
 
             ImGui::SameLine();
             ImGui::Text("%d ms", scrollTimeMs);
 
-            int32_t maxScrubMs = 60000;
+            // 位置のゲージの右端：曲の終わり（曲が読めないときは 60000ms）。それより後ろにノーツがあれば、そこ ＋ 5000ms まで
+            const double songEnd = songEndChartMs();
+            int32_t maxScrubMs = songEnd > 0.0 ? static_cast<int32_t>(std::ceil(songEnd)) : 60000;
             for(const auto& n : currentDiff().notes){
                 int32_t noteEnd = n.time + n.duration;
                 if(noteEnd + 5000 > maxScrubMs) maxScrubMs = noteEnd + 5000;
@@ -4545,9 +5664,13 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                 }
             }
 
-            ImGui::InputDouble("拡大率##play", &pixelsPerMs, 0.01, 0.1, "%.3f");
-            if(pixelsPerMs < 0.02) pixelsPerMs = 0.02;
-            if(pixelsPerMs > 3.0) pixelsPerMs = 3.0;
+            {
+                // 拡大率（px/ms）：つまみは対数（小さい所も大きい所も同じ感覚で動く）
+                double z = pixelsPerMs;
+                if(ImGui::SliderScalar("拡大率##play", ImGuiDataType_Double, &z, &ZOOM_MIN, &ZOOM_MAX, "%.3f", ImGuiSliderFlags_Logarithmic)){
+                    pixelsPerMs = std::clamp(z, ZOOM_MIN, ZOOM_MAX);   // つまみ：判定ラインの所を中心に
+                }
+            }
 
             ImGui::Checkbox("メトロノーム (M)##play", &metronomeOn);
             ImGui::SameLine();
@@ -4580,16 +5703,37 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                 falsePreviewPos = ImVec2(static_cast<float>(editorui::NOTE_RECT.x) - 690.0f, static_cast<float>(editorui::NOTE_RECT.y));
             };
 
+            if(multi < 2) falseMultiLoaded = false;   // 次に何個も選んだときに、そのときの値を読み込み直す
             if(multi >= 2){
                 // 範囲選択で何個も選んでいる
                 ImGui::TextColored(ImVec4(1.0f, 0.47f, 0.78f, 1.0f), "false ノーツを %d 個選んでいます", multi);
                 ImGui::Separator();
                 if(ImGui::Button("選んだものをプレビュー##fn", ImVec2(260.0f, 0.0f))) openPreview();
+                if(ImGui::Button("コピー (Ctrl+C)##fn", ImVec2(127.0f, 0.0f))) copyFalseSelection();
+                ImGui::SameLine();
+                if(blueprints.empty()) ImGui::BeginDisabled();
+                if(ImGui::Button("貼り付け (Ctrl+V)##fn", ImVec2(127.0f, 0.0f))) pasteClipboard();
+                if(blueprints.empty()) ImGui::EndDisabled();
                 if(ImGui::Button("選んだものを消す (Delete)##fn", ImVec2(260.0f, 0.0f))){
                     std::erase_if(fns, [](const EditorFalseNote& f){ return f.selected; });
                     selectedFalseIndex = -1;
                 }
                 if(ImGui::Button("選択を外す##fn", ImVec2(260.0f, 0.0f))){ clearFalseSelection(); selectedFalseIndex = -1; }
+
+                // 見た目（ノーツの種類）をまとめて変える：パレットと同じ 5 マス
+                //   ロングにするとき、長さ（何分の何マス）はそれぞれのノーツの値のまま。途中で見た目が変わる設定はそのまま残る
+                falseSection("見た目（ノーツの種類）をまとめて変える");
+                {
+                    const int picked = editorui::paletteMiniRow("fmtype");
+                    if(picked >= 0){
+                        for(auto& f : fns){
+                            if(!f.selected) continue;
+                            f.type = editorui::PALETTE[picked].type;
+                            f.isLong = editorui::PALETTE[picked].isLong;
+                            if(f.isLong && f.longCount <= 0) f.longCount = 1;
+                        }
+                    }
+                }
 
                 // 長さをまとめて変える
                 falseSection("長さをまとめて変える");
@@ -4616,13 +5760,126 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                     ImGui::SameLine();
                     ImGui::SetNextItemWidth(100.0f);
                     ImGui::InputInt("マス##fmlcnt", &falseMultiLongCount, 1, 4);
-                    falseMultiLongCount = std::clamp(falseMultiLongCount, 1, 1024);
+                    falseMultiLongCount = std::clamp(falseMultiLongCount, 1, FALSE_PLACE_COUNT_MAX);
                     ImGui::SameLine();
                     if(ImGui::Button("ロングの長さをそろえる##fml")){
                         for(auto& f : fns) if(f.selected && f.isLong){ f.longDiv = falseMultiLongDiv; f.longCount = falseMultiLongCount; }
                     }
                 }
                 ImGui::TextDisabled("譜面の上で、選んだものの消滅のつまみ・ロングの終端をドラッグしても、まとめて変わる");
+
+                // ----- 位置・出現と消滅・動き方を、まとめて同じ値にする -----
+                //   値は falseMulti に入れておき、「そろえる」を押した欄だけを、選んだもの全部に書き込む
+                //   選び始めた最初のフレームで、選んだものの先頭（時刻が一番早いもの）の値を読み込んでおく
+                if(!falseMultiLoaded){
+                    const EditorFalseNote* first = nullptr;
+                    for(const auto& f : fns) if(f.selected && (!first || f.start < first->start)) first = &f;
+                    if(first) falseMulti = *first;
+                    falseMultiLoaded = true;
+                }
+                ImGui::PushItemWidth(170.0f);
+
+                falseSection("描画方法だけ変える（位置はそのまま）");
+                {
+                    // px 描画と平面描画は、どちらも高さ(px)の y で位置を決めるので、決め方の番号を入れ替えるだけで位置は変わらない
+                    //   スナップ描画のノーツは触らない
+                    int pxCount = 0, flatCount = 0;
+                    for(const auto& f : fns){
+                        if(!f.selected) continue;
+                        if(f.posMode == 0) pxCount++;
+                        else if(f.posMode == 2) flatCount++;
+                    }
+                    ImGui::BeginDisabled(pxCount == 0);
+                    if(ImGui::Button(("px 描画 → 平面描画 (" + std::to_string(pxCount) + ")##fmconv").c_str(), ImVec2(260.0f, 0.0f))){
+                        for(auto& f : fns) if(f.selected && f.posMode == 0) f.posMode = 2;
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::BeginDisabled(flatCount == 0);
+                    if(ImGui::Button(("平面描画 → px 描画 (" + std::to_string(flatCount) + ")##fmconv").c_str(), ImVec2(260.0f, 0.0f))){
+                        for(auto& f : fns) if(f.selected && f.posMode == 2) f.posMode = 0;
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::TextDisabled("選んだものの中の px 描画・平面描画のノーツだけ。高さ(px)はそのまま");
+                }
+
+                falseSection("縦の位置をそろえる");
+                {
+                    const char* posNames[] = {"px 描画", "スナップ描画（何分先）", "平面描画（px・傾けても潰れない）"};
+                    ImGui::Combo("縦の決め方##fmpos", &falseMulti.posMode, posNames, 3);
+                }
+                if(falseMulti.posMode == 1){
+                    int di = 0;
+                    for(int k = 0; k < FALSE_PLACE_DIV_COUNT; k++) if(FALSE_PLACE_DIVS[k] == falseMulti.aheadDiv) di = k;
+                    if(ImGui::Combo("何分##fmpos", &di, FALSE_PLACE_DIV_NAMES, FALSE_PLACE_DIV_COUNT)) falseMulti.aheadDiv = FALSE_PLACE_DIVS[di];
+                    ImGui::InputInt("何マス先##fmpos", &falseMulti.aheadCount, 1, 4);
+                    falseMulti.aheadCount = std::clamp(falseMulti.aheadCount, -FALSE_PLACE_COUNT_MAX, FALSE_PLACE_COUNT_MAX);
+                }
+                else{
+                    editorui::heightPicker("高さ (px)##fmpos", falseMulti);
+                }
+                if(ImGui::Button("縦の位置をそろえる##fmpos", ImVec2(260.0f, 0.0f))){
+                    for(auto& f : fns){
+                        if(!f.selected) continue;
+                        f.posMode = falseMulti.posMode;
+                        if(falseMulti.posMode == 1){ f.aheadDiv = falseMulti.aheadDiv; f.aheadCount = falseMulti.aheadCount; }
+                        else f.y = falseMulti.y;
+                    }
+                }
+
+                falseSection("出現・消滅をそろえる");
+                {
+                    const char* modeNames[] = {"すぐ", "グリッチ"};
+                    ImGui::Combo("出現の方法##fmap", &falseMulti.appear, modeNames, 2);
+                    if(falseMulti.appear == 1){
+                        ImGui::InputInt("出現のグリッチ (ms)##fmap", &falseMulti.appearMs, 10, 100);
+                        falseMulti.appearMs = std::max(0, falseMulti.appearMs);
+                    }
+                    ImGui::Combo("消滅の方法##fmap", &falseMulti.disappear, modeNames, 2);
+                    if(falseMulti.disappear == 1){
+                        ImGui::InputInt("消滅のグリッチ (ms)##fmap", &falseMulti.disappearMs, 10, 100);
+                        falseMulti.disappearMs = std::max(0, falseMulti.disappearMs);
+                    }
+                }
+                if(ImGui::Button("出現をそろえる##fmap")){
+                    for(auto& f : fns) if(f.selected){ f.appear = falseMulti.appear; f.appearMs = falseMulti.appearMs; }
+                }
+                ImGui::SameLine();
+                if(ImGui::Button("消滅をそろえる##fmap")){
+                    for(auto& f : fns) if(f.selected){ f.disappear = falseMulti.disappear; f.disappearMs = falseMulti.disappearMs; }
+                }
+
+                falseSection("動き方（進む方向・速さ）をそろえる");
+                {
+                    float dir = static_cast<float>(falseMulti.dirDeg);
+                    if(ImGui::SliderFloat("方向 (度)##fmmv", &dir, 0.0f, 360.0f, "%.0f")) falseMulti.dirDeg = dir;
+                    if(ImGui::SmallButton("上##fmmv")) falseMulti.dirDeg = 0.0;
+                    ImGui::SameLine();
+                    if(ImGui::SmallButton("右##fmmv")) falseMulti.dirDeg = 90.0;
+                    ImGui::SameLine();
+                    if(ImGui::SmallButton("下##fmmv")) falseMulti.dirDeg = 180.0;
+                    ImGui::SameLine();
+                    if(ImGui::SmallButton("左##fmmv")) falseMulti.dirDeg = 270.0;
+                    ImGui::InputDouble("速さ##fmmv", &falseMulti.speed, 0.1, 1.0, "%.2f");
+                }
+                if(ImGui::Button("動き方をそろえる##fmmv", ImVec2(260.0f, 0.0f))){
+                    for(auto& f : fns) if(f.selected){ f.dirDeg = falseMulti.dirDeg; f.speed = falseMulti.speed; }
+                }
+
+                ImGui::Spacing();
+                if(ImGui::Button("3 つ全部をそろえる##fmall", ImVec2(260.0f, 0.0f))){
+                    for(auto& f : fns){
+                        if(!f.selected) continue;
+                        f.posMode = falseMulti.posMode;
+                        if(falseMulti.posMode == 1){ f.aheadDiv = falseMulti.aheadDiv; f.aheadCount = falseMulti.aheadCount; }
+                        else f.y = falseMulti.y;
+                        f.appear = falseMulti.appear; f.appearMs = falseMulti.appearMs;
+                        f.disappear = falseMulti.disappear; f.disappearMs = falseMulti.disappearMs;
+                        f.dirDeg = falseMulti.dirDeg; f.speed = falseMulti.speed;
+                    }
+                }
+                if(ImGui::Button("先頭のノーツの値を読み込む##fmall", ImVec2(260.0f, 0.0f))) falseMultiLoaded = false;
+                ImGui::PopItemWidth();
+                ImGui::TextDisabled("値を変えて「そろえる」を押した欄だけが、選んだもの全部に入る");
                 ImGui::Spacing();
                 ImGui::TextDisabled("選んだものをドラッグでまとめて上下に動かす");
                 ImGui::TextDisabled("1 個だけクリックすると、その中身をここで直せる");
@@ -4634,6 +5891,13 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                 if(ImGui::SmallButton("プレビュー##fn")) openPreview();
                 ImGui::SameLine();
                 if(ImGui::SmallButton("選択を外す##fn")){ selectedFalseIndex = -1; clearFalseSelection(); }
+                if(selectedFalseIndex >= 0){
+                    if(ImGui::SmallButton("コピー (Ctrl+C)##fn1")) copyFalseSelection();
+                    ImGui::SameLine();
+                    if(blueprints.empty()) ImGui::BeginDisabled();
+                    if(ImGui::SmallButton("貼り付け (Ctrl+V)##fn1")) pasteClipboard();
+                    if(blueprints.empty()) ImGui::EndDisabled();
+                }
                 if(selectedFalseIndex >= 0){
                     ImGui::PushItemWidth(200.0f);
 
@@ -4692,6 +5956,8 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
             else{
                 ImGui::TextDisabled("false ノーツをクリックすると、ここで中身を直せます");
                 ImGui::TextDisabled("Shift+ドラッグで何個も選べます");
+                ImGui::TextDisabled("Ctrl+C でコピー、Ctrl+V で判定ラインの位置に貼り付け");
+                if(!blueprints.empty() && ImGui::Button("貼り付け (Ctrl+V)##fn0", ImVec2(260.0f, 0.0f))) pasteClipboard();
             }
         }
         else if(selectedNoteIndex >= 0){
@@ -4869,7 +6135,14 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                         ImGui::InputInt("時刻(ms)##speed", &ev.time);
                         ImGui::InputDouble("目標の速度##speed", &ev.target, 0.1, 1.0, "%.2f");
 
-                        editorui::easingPicker("イージング##speed", ev.easing);   // クリックでカードのウィンドウ
+                        {
+                            editorui::EasePreview pv;   // EASING のウィンドウのプレビュー：このイベント
+                            pv.notes = &currentDiff().notes;
+                            pv.events = &currentDiff().speedEvents;
+                            pv.selfIndex = static_cast<int>(idx);
+                            pv.self = ev;
+                            editorui::easingPicker("イージング##speed", ev.easing, ev.curve, &pv);   // クリックで EASING のウィンドウ
+                        }
 
                         ImGui::InputInt("変化にかける時間(ms)##speed", &ev.duration);
 
@@ -4998,6 +6271,34 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                         ImGui::Spacing();
                     }
 
+                    // ===== 情報：SHOP での値段（曲ごと。譜面の "price"）=====
+                    //   チェックを外すと決めない（shop.json の "songPrices"・"songPrice" の値段になる）
+                    {
+                        ImGui::TextColored(ImVec4(0.0f, 0.86f, 1.0f, 1.0f), "SHOP の値段");
+                        ImGui::SameLine();
+                        ImGui::TextDisabled("（この曲を 1 曲だけ買うときの Cube。ALL BUY はジャンルの曲の合計になる）");
+                        bool setPrice = meta.price >= 0;
+                        if(ImGui::Checkbox("値段を決める##price", &setPrice)) meta.price = setPrice ? 100 : -1;
+                        if(setPrice){
+                            ImGui::SameLine();
+                            ImGui::PushItemWidth(200.0f);
+                            int p = static_cast<int>(std::min<long long>(meta.price, 1000000000LL));
+                            if(ImGui::InputInt("Cube##price", &p, 10, 100)) meta.price = std::max(0, p);
+                            ImGui::PopItemWidth();
+                            if(meta.price == 0){
+                                ImGui::SameLine();
+                                ImGui::TextDisabled("（0 = 無料。買わなくても遊べる）");
+                            }
+                        }
+                        else{
+                            ImGui::SameLine();
+                            ImGui::TextDisabled("決めていない：shop.json の値段");
+                        }
+                        ImGui::Spacing();
+                        ImGui::Separator();
+                        ImGui::Spacing();
+                    }
+
                     // ===== 情報：コンボ数・ノーツの数（編集中の難易度） =====
                     //   コンボ数はプレイ画面と同じ数え方：
                     //     ・単発（通常・ドラッグ・レーン）：1
@@ -5108,7 +6409,81 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                 }
                 else{
                     // ===== FILE：曲・作曲者・オフセット・保存／読込・BPM 解析 =====
-                    ImGui::InputText("曲ファイル名##file", bgmBuf, sizeof(bgmBuf));
+                    // 曲ファイル名：欄をクリックすると、sounds フォルダの曲の一覧が開く（そこから選ぶ）
+                    ImGui::InputText("曲ファイル名##file", bgmBuf, sizeof(bgmBuf), ImGuiInputTextFlags_ReadOnly);
+                    if(ImGui::IsItemClicked()){
+                        // 一覧を作り直す：エディタは bin_w_static の中で動くので、まず sounds/、なければ bin_w_static/sounds/
+                        bgmPickFiles.clear();
+                        bgmPickFolder.clear();
+                        for(const char* dir : {"sounds", "bin_w_static/sounds"}){
+                            std::error_code ec;
+                            if(!std::filesystem::is_directory(toUtf8Path(dir), ec)) continue;
+                            bgmPickFolder = dir;
+                            for(const auto& ent : std::filesystem::directory_iterator(toUtf8Path(dir), ec)){
+                                if(!ent.is_regular_file(ec)) continue;
+                                std::string ext = ent.path().extension().string();
+                                std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char ch){ return static_cast<char>(std::tolower(ch)); });
+                                if(ext != ".mp3" && ext != ".ogg" && ext != ".wav" && ext != ".flac" && ext != ".opus") continue;
+                                const std::u8string u8 = ent.path().filename().u8string();
+                                bgmPickFiles.emplace_back(reinterpret_cast<const char*>(u8.data()), u8.size());
+                            }
+                            break;
+                        }
+                        std::sort(bgmPickFiles.begin(), bgmPickFiles.end());
+                        bgmPickFilter[0] = '\0';
+                        bgmPickFocus = true;
+                        ImGui::OpenPopup("##bgmpick");
+                    }
+                    ImGui::TextDisabled("欄をクリックで sounds フォルダの曲から選ぶ");
+
+                    // ----- 曲の一覧 -----
+                    //   上の欄に文字を打つと、名前にその文字が入っている曲だけに絞る
+                    //   クリックで選ぶ（今の曲は水色）。選ぶと、エディタで鳴らす曲も入れ替える
+                    ImGui::SetNextWindowSize(ImVec2(520.0f, 0.0f), ImGuiCond_Always);
+                    if(ImGui::BeginPopup("##bgmpick")){
+                        ImGui::TextColored(ImVec4(0.0f, 0.86f, 1.0f, 1.0f), "曲を選ぶ   %s/",
+                                           bgmPickFolder.empty() ? "sounds（見つからない）" : bgmPickFolder.c_str());
+                        ImGui::Separator();
+                        if(bgmPickFocus){ ImGui::SetKeyboardFocusHere(); bgmPickFocus = false; }
+                        ImGui::SetNextItemWidth(-1.0f);
+                        ImGui::InputTextWithHint("##bgmfilter", "名前で絞り込む", bgmPickFilter, sizeof(bgmPickFilter));
+                        ImGui::BeginChild("##bgmlist", ImVec2(0.0f, 420.0f), true);
+                        if(bgmPickFiles.empty()){
+                            ImGui::TextDisabled("曲のファイル（mp3 / ogg / wav / flac / opus）がありません");
+                        }
+                        std::string filter = bgmPickFilter;
+                        std::transform(filter.begin(), filter.end(), filter.begin(), [](unsigned char ch){ return static_cast<char>(std::tolower(ch)); });
+                        for(const auto& name : bgmPickFiles){
+                            if(!filter.empty()){
+                                std::string low = name;
+                                std::transform(low.begin(), low.end(), low.begin(), [](unsigned char ch){ return static_cast<char>(std::tolower(ch)); });
+                                if(low.find(filter) == std::string::npos) continue;
+                            }
+                            const bool cur = (name == meta.bgm);
+                            if(cur) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.0f, 1.0f, 1.0f, 1.0f));
+                            if(ImGui::Selectable(name.c_str(), cur)){
+                                if(name != meta.bgm){
+                                    // 鳴らしている曲を止めて捨てる（次に再生したときに新しい曲を読む）
+                                    if(bgm){
+                                        Mix_HaltMusic();
+                                        Mix_FreeMusic(bgm);
+                                        bgm = nullptr;
+                                    }
+                                    isPlaying = false;
+                                    musicNeedsStart = true;
+                                    snprintf(bgmBuf, sizeof(bgmBuf), "%s", name.c_str());
+                                }
+                                ImGui::CloseCurrentPopup();
+                            }
+                            if(cur){
+                                ImGui::PopStyleColor();
+                                if(ImGui::IsWindowAppearing()) ImGui::SetScrollHereY(0.5f);   // 開いたとき、今の曲が見える所まで送る
+                            }
+                        }
+                        ImGui::EndChild();
+                        ImGui::TextDisabled("クリックで選ぶ / Esc で閉じる");
+                        ImGui::EndPopup();
+                    }
                     meta.bgm = bgmBuf;
 
                     ImGui::InputText("作曲者##file", composerBuf, sizeof(composerBuf));
@@ -5370,7 +6745,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
 
             // 時刻 → 画面の y（範囲外は画面の少し外に丸める。int のあふれ防止）
             auto timeToY = [&](double t) -> int {
-                double y = judgeY - (t - scrollTimeMs) * effectivePixelsPerMs;
+                double y = judgeY - (t - (scrollTimeMs + scrollSubMs)) * effectivePixelsPerMs;
                 return static_cast<int>(std::clamp(y, -20.0, static_cast<double>(SCREEN_H + 20)));
             };
 
@@ -5379,7 +6754,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
 
             const int HATCH_STEP = 24;   // 斜線の間隔(px)
             // 斜線を譜面と一緒に流すためのずれ（スクロールしても斜線が止まって見えないように）
-            const int hatchPhase = static_cast<int>(std::fmod(scrollTimeMs * effectivePixelsPerMs, static_cast<double>(HATCH_STEP)));
+            const int hatchPhase = static_cast<int>(std::fmod((scrollTimeMs + scrollSubMs) * effectivePixelsPerMs, static_cast<double>(HATCH_STEP)));
 
             // 曲の始まりの状態：W(0) と O(5) のレーンは最初から閉じている（PlayScene の laneActive の初期値と同じ）
             const bool INITIAL_ACTIVE[6] = {false, true, true, true, true, false};
@@ -5446,8 +6821,8 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
             const std::vector<SigSeg> segs = buildSigSegs(currentDiff(), tm);
             const double gb = 4.0 / gridDivisor;   // グリッド1マスの拍数
 
-            const double viewStartTime = scrollTimeMs - (SCREEN_H - judgeY) / effectivePixelsPerMs;
-            const double viewEndTime   = scrollTimeMs + judgeY / effectivePixelsPerMs;
+            const double viewStartTime = (scrollTimeMs + scrollSubMs) - (SCREEN_H - judgeY) / effectivePixelsPerMs;
+            const double viewEndTime   = (scrollTimeMs + scrollSubMs) + judgeY / effectivePixelsPerMs;
             const double beat0 = tempoBeatAt(tm, viewStartTime);
             const double beat1 = tempoBeatAt(tm, viewEndTime);
 
@@ -5470,7 +6845,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                     if(beat >= segEnd - 1.0e-9) break;    // 境目の線は次の区切りが引く
 
                     const double t = tempoTimeAt(tm, beat);
-                    const int gy = judgeY - static_cast<int>((t - scrollTimeMs) * effectivePixelsPerMs);
+                    const int gy = judgeY - static_cast<int>((t - (scrollTimeMs + scrollSubMs)) * effectivePixelsPerMs);
 
                     const double r = (beat - sg.beat) / unit;   // 区切りの先頭から何拍目か
                     const bool isBeatLine = std::abs(r - std::round(r)) < 1.0e-6;
@@ -5503,7 +6878,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                             const double beat = sg.beat + k * len;
                             if(beat >= segEnd - 1.0e-9) break;
                             const double t = tempoTimeAt(tm, beat);
-                            const int gy = judgeY - static_cast<int>((t - scrollTimeMs) * effectivePixelsPerMs);
+                            const int gy = judgeY - static_cast<int>((t - (scrollTimeMs + scrollSubMs)) * effectivePixelsPerMs);
                             if(gy < -30 || gy > SCREEN_H + 30) continue;
 
                             SDL_SetRenderDrawColor(renderer, 200, 200, 235, 255);
@@ -5533,11 +6908,19 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
         speedLabelHits.clear();
         const float labelRight = static_cast<float>(startX) - 10.0f;
         //   A_SPEED は黄色、B_SPEED は赤（形は同じ）。同じ時刻に A と B があるときは、B の枠を A の枠の左に並べる
+        //   帯と線は、効くレーンの範囲だけに描く（全部のレーンなら今まで通り）
+        auto speedLabelText = [](const EditorSpeedEvent& s, char* buf, size_t n){
+            if(s.lane == 0 && s.width >= 6) snprintf(buf, n, "%s %.2fx", s.isB ? "B_SPD" : "A_SPD", s.target);
+            else if(s.width == 1) snprintf(buf, n, "%s %.2fx  L%d", s.isB ? "B_SPD" : "A_SPD", s.target, s.lane + 1);
+            else snprintf(buf, n, "%s %.2fx  L%d-%d", s.isB ? "B_SPD" : "A_SPD", s.target, s.lane + 1, s.lane + s.width);
+        };
         for(size_t si = 0; si < currentDiff().speedEvents.size(); si++){
             const auto& s = currentDiff().speedEvents[si];
             const SDL_Color c = speedEventColor(s.isB);
-            int ly = judgeY - static_cast<int>((s.time - scrollTimeMs) * effectivePixelsPerMs);
-            int ey = judgeY - static_cast<int>((s.time + s.duration - scrollTimeMs) * effectivePixelsPerMs);
+            int ly = judgeY - static_cast<int>((s.time - (scrollTimeMs + scrollSubMs)) * effectivePixelsPerMs);
+            int ey = judgeY - static_cast<int>((s.time + s.duration - (scrollTimeMs + scrollSubMs)) * effectivePixelsPerMs);
+            const int spanL = laneX[std::clamp(s.lane, 0, 5)];
+            const int spanR = laneX[std::clamp(s.lane + s.width - 1, 0, 5)] + laneWidth;
 
             // 適用時間を薄い色の帯で表現する(画面内に一部でも重なっていれば描画)
             if(!(ly < -20 && ey < -20) && !(ly > SCREEN_H + 20 && ey > SCREEN_H + 20)){
@@ -5545,43 +6928,51 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                 int yBottom = std::max(ly, ey);
                 if(s.isB) SDL_SetRenderDrawColor(renderer, 255, 130, 130, 40);
                 else      SDL_SetRenderDrawColor(renderer, 255, 240, 150, 40);
-                SDL_Rect bandRect = {startX, yTop, lanesRight - startX, yBottom - yTop};
+                SDL_Rect bandRect = {spanL, yTop, spanR - spanL, yBottom - yTop};
                 SDL_RenderFillRect(renderer, &bandRect);
 
                 // 終端にも薄い線を引き、Ctrl+ドラッグで掴める位置を視覚的に示す
                 SDL_SetRenderDrawColor(renderer, c.r, c.g, c.b, 100);
-                SDL_RenderDrawLine(renderer, startX, ey, lanesRight, ey);
+                SDL_RenderDrawLine(renderer, spanL, ey, spanR, ey);
             }
 
             if(ly < -20 || ly > SCREEN_H + 20) continue;
 
             SDL_SetRenderDrawColor(renderer, c.r, c.g, c.b, 200);
-            SDL_Rect thick = {startX, ly - 1, lanesRight - startX, 3};
+            SDL_Rect thick = {spanL, ly - 1, spanR - spanL, 3};
             SDL_RenderFillRect(renderer, &thick);
+            if(spanL > startX){   // レーンの一部だけに効くとき：左のレーンの端までは細い点線でつなぐ（どの枠の線か分かるように）
+                SDL_SetRenderDrawColor(renderer, c.r, c.g, c.b, 110);
+                for(int x = startX; x < spanL; x += 8) SDL_RenderDrawLine(renderer, x, ly, std::min(x + 4, spanL), ly);
+            }
 
             char buf[64];
-            snprintf(buf, sizeof(buf), "%s %.2fx", s.isB ? "B_SPD" : "A_SPD", s.target);
+            speedLabelText(s, buf, sizeof(buf));
             const ImVec2 ts = ImGui::CalcTextSize(buf);
             const float padX = 8.0f, padY = 3.0f;
-            // B の枠：同じ時刻に A があれば、A の枠の左に並べる
+            // 同じ時刻の SPEED が前にあれば、その枠の左に並べる（A と B、レーン違いの SPEED が重ならないように）
             float right = labelRight;
-            if(s.isB){
-                for(const auto& o : currentDiff().speedEvents){
-                    if(o.isB || o.time != s.time) continue;
-                    char ob[64];
-                    snprintf(ob, sizeof(ob), "A_SPD %.2fx", o.target);
-                    right -= ImGui::CalcTextSize(ob).x + padX * 2.0f + 6.0f;
-                    break;
-                }
+            for(size_t oi = 0; oi < si; oi++){
+                const auto& o = currentDiff().speedEvents[oi];
+                if(o.time != s.time) continue;
+                char ob[64];
+                speedLabelText(o, ob, sizeof(ob));
+                right -= ImGui::CalcTextSize(ob).x + padX * 2.0f + 6.0f;
             }
             const ImVec2 b0(right - ts.x - padX * 2.0f, static_cast<float>(ly) - ts.y - padY * 2.0f - 2.0f);
             const ImVec2 b1(right, static_cast<float>(ly) - 2.0f);
             const bool editing = speedEditOpen && speedEditIndex == static_cast<int>(si);
             const ImU32 col  = IM_COL32(c.r, c.g, c.b, 255);
+            const bool picked = s.selected;   // 範囲選択で選ばれている
             const ImU32 fill = s.isB ? (editing ? IM_COL32(90, 25, 25, 230) : IM_COL32(32, 10, 10, 220))
                                      : (editing ? IM_COL32(90, 70, 20, 230) : IM_COL32(30, 26, 10, 220));
             bgDraw->AddRectFilled(b0, b1, fill);
             bgDraw->AddRect(b0, b1, col, 0.0f, 0, editing ? 2.5f : 1.5f);
+            if(picked){
+                // 選ばれている枠：ノーツの範囲選択と同じ水色の太い枠を、外側に重ねる
+                bgDraw->AddRectFilled(b0, b1, IM_COL32(0, 200, 255, 50));
+                bgDraw->AddRect(ImVec2(b0.x - 3.0f, b0.y - 3.0f), ImVec2(b1.x + 3.0f, b1.y + 3.0f), IM_COL32(0, 255, 255, 255), 0.0f, 0, 2.5f);
+            }
             bgDraw->AddText(ImVec2(b0.x + padX, b0.y + padY), col, buf);
             // 枠から線までを短くつなぐ（どの線の数字か分かるように）
             bgDraw->AddLine(ImVec2(right, static_cast<float>(ly)), ImVec2(static_cast<float>(startX), static_cast<float>(ly)),
@@ -5592,7 +6983,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
         }
 
         for(const auto& b : currentDiff().bpmEvents){
-            int ly = judgeY - static_cast<int>((b.time - scrollTimeMs) * effectivePixelsPerMs);
+            int ly = judgeY - static_cast<int>((b.time - (scrollTimeMs + scrollSubMs)) * effectivePixelsPerMs);
             if(ly < -20 || ly > SCREEN_H + 20) continue;
 
             SDL_SetRenderDrawColor(renderer, 80, 220, 255, 200);
@@ -5643,7 +7034,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
 
         // ----- 右クリックメニューが開いている間、追加先の線を光らせる -----
         if(eventMenuOpen){
-            const int my = judgeY - static_cast<int>((eventMenuTime - scrollTimeMs) * effectivePixelsPerMs);
+            const int my = judgeY - static_cast<int>((eventMenuTime - (scrollTimeMs + scrollSubMs)) * effectivePixelsPerMs);
             if(my > -10 && my < SCREEN_H + 10){
                 SDL_SetRenderDrawColor(renderer, 0, 255, 255, 230);
                 SDL_Rect mark = {startX, my - 2, lanesRight - startX, 4};
@@ -5706,7 +7097,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
 
             // ノーツのヘッドの y
             auto headYOf = [&](const EditorNote& n) -> int {
-                return judgeY - static_cast<int>((n.time - scrollTimeMs) * effectivePixelsPerMs);
+                return judgeY - static_cast<int>((n.time - (scrollTimeMs + scrollSubMs)) * effectivePixelsPerMs);
             };
 
             // 同時押しの線：同じ時刻・別レーンのノーツを線でつなぐ
@@ -5754,7 +7145,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                 float bodyTop = headTop;   // 選択の縁取りの上端（ロングなら帯の上端）
 
                 if(n.isLong()){
-                    const int tailY = judgeY - static_cast<int>((n.time + n.duration - scrollTimeMs) * effectivePixelsPerMs);
+                    const int tailY = judgeY - static_cast<int>((n.time + n.duration - (scrollTimeMs + scrollSubMs)) * effectivePixelsPerMs);
 
                     // 終端だけを選んでいる：終端のまわりを縁取りする（ドラッグで長さを変えられる印）
                     if(n.tailSelected && tailY > -50 && tailY < SCREEN_H + 50){
@@ -5836,11 +7227,18 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
                 const bool sel = static_cast<int>(i) == selectedFalseIndex || f.selected;
 
                 // 小さな帯（出現〜消滅）
-                SDL_Color strip = {255, 120, 200, static_cast<Uint8>(sel ? 230 : 150)};
+                SDL_Color strip = {255, 120, 200, static_cast<Uint8>((sel || f.endSelected) ? 230 : 150)};
                 fBand.add(g.stripX, g.endY, FALSE_STRIP_W, g.headY - g.endY, 2.0f, strip);
-                fHead.add(g.stripX - 3.0f, g.endY - 3.0f, FALSE_STRIP_W + 6.0f, 6.0f, 3.0f, SDL_Color{255, 255, 255, 230});   // 消滅のつまみ
+                if(f.endSelected){
+                    // 帯の上の端だけを範囲選択している：つまみを水色にして大きくし、まわりに枠（ドラッグで、選んだもの全部の消滅の時刻が動く）
+                    fHead.add(g.stripX - 5.0f, g.endY - 5.0f, FALSE_STRIP_W + 10.0f, 10.0f, 4.0f, SDL_Color{0, 255, 255, 255});
+                    fSel.addOutline(g.stripX - 9.0f, g.endY - 9.0f, FALSE_STRIP_W + 18.0f, 18.0f, 6.0f, 2.0f, SDL_Color{0, 255, 255, 220});
+                }
+                else{
+                    fHead.add(g.stripX - 3.0f, g.endY - 3.0f, FALSE_STRIP_W + 6.0f, 6.0f, 3.0f, SDL_Color{255, 255, 255, 230});   // 消滅のつまみ
+                }
                 for(const auto& c : f.changes){
-                    const float cy = static_cast<float>(judgeY - (c.time - scrollTimeMs) * effectivePixelsPerMs);
+                    const float cy = static_cast<float>(judgeY - (c.time - (scrollTimeMs + scrollSubMs)) * effectivePixelsPerMs);
                     if(cy < g.endY || cy > g.headY) continue;
                     fHead.add(g.stripX - 2.0f, cy - 2.0f, FALSE_STRIP_W + 4.0f, 4.0f, 2.0f, editorui::noteColor(c.type));
                 }
@@ -5954,7 +7352,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
         // ----- 範囲選択の四角 -----
         if(boxSelecting){
             // 始点は時刻で覚えているので、今のスクロール位置で y に直す（int があふれないよう丸める）
-            const double y0d = judgeY - (boxStartTime - scrollTimeMs) * effectivePixelsPerMs;
+            const double y0d = judgeY - (boxStartTime - (scrollTimeMs + scrollSubMs)) * effectivePixelsPerMs;
             const int y0 = static_cast<int>(std::clamp(y0d, -10000.0, 10000.0));
             SDL_Rect r = {
                 std::min(boxStartX, boxNowX), std::min(y0, boxNowY),
@@ -5968,7 +7366,7 @@ GameScene chartCreateScene(SDL_Window* window, SDL_Renderer* renderer, std::stri
 
         // 配置のウィンドウを開いている時刻：レーンの上にピンクの線
         if(falseMode && falsePlaceOpen){
-            const float y = static_cast<float>(judgeY - (falsePlaceTime - scrollTimeMs) * effectivePixelsPerMs);
+            const float y = static_cast<float>(judgeY - (falsePlaceTime - (scrollTimeMs + scrollSubMs)) * effectivePixelsPerMs);
             if(y > -10.0f && y < SCREEN_H + 10.0f){
                 ImDrawList* bg = ImGui::GetBackgroundDrawList();
                 bg->AddLine(ImVec2(static_cast<float>(startX) - 20.0f, y), ImVec2(static_cast<float>(lanesRight) + 20.0f, y), IM_COL32(255, 120, 200, 230), 3.0f);

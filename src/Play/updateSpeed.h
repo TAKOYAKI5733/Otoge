@@ -3,11 +3,13 @@
 #include "GameCommon.h"
 #include "Play/type.h"
 #include "Play/GameContext.h"
+#include "Play/SpeedEasing.h"   // イージングの値（プリセット 1〜31・自分で作った曲線 100）
 
+// ※ 今のゲームは Play/LaneSpeed.h（ScrollMap::buildUnified）を使う。これは前の方式（念のため残してある）
 inline void updateNoteSpeed(
-    int32_t musicTime, 
-    double noteSpeed, 
-    double& currentNoteSpeed, 
+    int32_t musicTime,
+    double noteSpeed,
+    double& currentNoteSpeed,
     std::vector<SpeedEvent>& speedEvents
 ){
     double targetSpeedActive = noteSpeed;
@@ -22,23 +24,12 @@ inline void updateNoteSpeed(
 
             int32_t elapsedTime = musicTime - ev.triggerTime;
 
-            if(elapsedTime >= ev.duration){
+            if(elapsedTime >= ev.duration || !speedease::usable(ev.easing, ev.curve.get())){
                 targetSpeedActive = ev.targetspeed;
             }
             else{
-                double t = static_cast<double>(elapsedTime) / ev.duration;
-                if(ev.easing == 1){
-                    targetSpeedActive = ev.startSpeed + (ev.targetspeed - ev.startSpeed) * t;
-                }
-                else if(ev.easing == 2){
-                    targetSpeedActive = ev.startSpeed + (ev.targetspeed - ev.startSpeed) * easeOutCubic(t);
-                }
-                else if(ev.easing == 3){
-                    targetSpeedActive = ev.startSpeed + (ev.targetspeed - ev.startSpeed) *easeInCubic(t);
-                }
-                else{
-                    targetSpeedActive = ev.targetspeed;
-                }
+                const double t = static_cast<double>(elapsedTime) / ev.duration;
+                targetSpeedActive = ev.startSpeed + (ev.targetspeed - ev.startSpeed) * speedease::value(ev.easing, ev.curve.get(), t);
             }
             speedControlled = true;
         }

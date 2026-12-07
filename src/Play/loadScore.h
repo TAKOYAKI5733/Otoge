@@ -214,7 +214,11 @@ inline bool loadScore(const std::string& filename, std::string& bgmName, std::ve
                 ev.triggerTime = item.at("time").get<int32_t>();
                 ev.targetspeed = item.at("target").get<double>();
                 ev.easing = item.at("easing").get<int>();
+                ev.curve = speedease::curveOf(item, ev.easing);   // easing = 100 のとき：自分で作った曲線（"easeCurve"）
                 ev.duration = item.value("duration", 500);
+                // 効くレーン（書いていなければ全部のレーン）
+                ev.lane = std::clamp(item.value("lane", 0), 0, 5);
+                ev.width = std::clamp(item.value("width", 6), 1, 6 - ev.lane);
 
                 speedEvents.push_back(ev);
             }

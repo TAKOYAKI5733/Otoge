@@ -100,6 +100,7 @@ int main(){
 
     // 設定ファイルの値でVSyncとFPS上限を反映
     SDL_RenderSetVSync(renderer, playerSettings.vsync ? 1 : 0);
+    g_framePacer.setVsync(playerSettings.vsync, window, g_streamMode);   // 配信モードで VSync ON なら、VSync に任せる（FramePacer.h）
     g_framePacer.setCap(playerSettings.fpsCap);
     g_framePacer.setAutoCap(playerSettings.fpsAuto, window);   // FPS 自動が ON ならモニターの Hz に合わせる
 
@@ -219,6 +220,11 @@ int main(){
             // メニュー画面（MenuScene.cpp）：PLAY → 選曲画面、CREATE → 譜面作成（新しい譜面）、ESC → タイトル
             case GameScene::Menu:{
                 currentScene = menuScene(window, renderer, playerSettings, selectedScore);
+                break;
+            }
+
+            case GameScene::Shop:{
+                currentScene = shopScene(window, renderer, playerSettings);
                 break;
             }
 

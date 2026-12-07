@@ -1,0 +1,56 @@
+{
+  "bgm": "05 Fly Wit Me.mp3",
+  "composer": "Camellia",
+  "difficulties": [
+    {
+      "bpm": 174.0,
+      "bpmEvents": [],
+      "chartCreator": "TKYK.env",
+      "level": "0",
+      "name": "EASY",
+      "notes": [],
+      "sigDen": 4,
+      "sigNum": 4,
+      "speedEvents": []
+    },
+    {
+      "bpm": 174.0,
+      "bpmEvents": [],
+      "chartCreator": "TKYK.env",
+      "level": "0",
+      "name": "HARD",
+      "notes": [],
+      "sigDen": 4,
+      "sigNum": 4,
+      "speedEvents": []
+    },
+    {
+      "bpm": 174.0,
+      "bpmEvents": [],
+      "chartCreator": "TKYK.env",
+      "level": "16",
+      "name": "MASTER(4LINE)",
+      "notes": [],
+      "sigDen": 4,
+      "sigNum": 4,
+      "speedEvents": []
+    },
+    {
+      "bpm": 174.0,
+      "bpmEvents": [],
+      "chartCreator": "TKYK.env",
+      "level": "0",
+      "name": "MASTER(6LINE)",
+      "notes": [],
+      "sigDen": 4,
+      "sigNum": 4,
+      "speedEvents": []
+    }
+  ],
+  "genres": [
+    "Inst."
+  ],
+  "offset": 0.0,
+  "previewStart": 125517.0,
+  "price": 8800
+}

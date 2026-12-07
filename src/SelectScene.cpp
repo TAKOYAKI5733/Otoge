@@ -5,12 +5,17 @@
 #include "Settingspanel.h"
 #include "TapSound.h"
 #include "SongPreview.h"     // 試聴：開始位置から10秒、フェードで繰り返し
+#include "SphereBackdrop.h"     // 背景：球の中にいるような Cube 色の線（ぼかしの手前・一番奥）
 #include "SelectBackground.h"   // 背景：選んでいる曲のジャケットのぼかし（切り替えは中割り）＋ 低音で背景だけズーム
 #include "Play/CubeWallet.h"    // 持っている Cube の総数（cubes.json）
-#include "CubeShowcase.h"       // 画面の真ん中の回る台座と立方体（メニュー画面と共通）
+#include "CubeShowcase.h"       // 画面の真ん中の回る立方体（メニュー画面と共通）
+#include "CubeWindow.h"         // Cube の総数のウィンドウ（真ん中の立方体をクリック。メニュー画面と共通）
 #include "QuarryReveal.h"        // ウィンドウを Cube から作り出す出方（光の線 → 枠 → 上から生成）
 #include "SongGenre.h"
 #include "HoloWindow.h"         // ウィンドウの見た目（Cube の色のホログラム・走査線・たまにグリッチ）
+#include "ShopData.h"           // 楽曲の解放（SHOP で買ったフォルダ・最初から遊べるフォルダ）
+#include "Constellation.h"      // 星座の選曲（Cube のまわりのジャンル・曲の星）
+#include "Records.h"            // 自分の記録（ハイスコア・クリア状況）
 #include <algorithm>
 #include <unordered_map>
 #include <cmath>
@@ -37,6 +42,9 @@ struct SongInfo{
     double previewStartMs = 0.0;   // 試聴の開始位置（曲ファイル上の ms）
     std::filesystem::file_time_type fileTime = std::filesystem::file_time_type::max();
     std::vector<std::string> genres;   // 譜面ファイルの更新日時（ジャンル選択中の背景に使う。分からなければ一番新しい扱い）
+    std::string folder;                // 入っている scores/ のフォルダの名前（UTF-8）。SHOP のジャンル
+    std::string shopId;                // SHOP で買う単位の曲の名前（"フォルダ/ファイル名.json"）
+    int baseOrder = 0;                 // 読み込んだ順番（フォルダの順）。並べ替えの「デフォルト」に使う
 
     double currentScale = 1.0;
     double currentY = -1.0;
@@ -65,8 +73,10 @@ enum class SelectMode{
 
 // ALL の並べ替えの基準
 enum class SortKey{
-    Title,   // 曲名
-    Level    // 表示中の難易度のレベル
+    Title,     // 曲名
+    Level,     // 表示中の難易度のレベル
+    Default,   // フォルダの順（読み込んだ順）
+    Score      // 表示中の難易度の自分のハイスコア（遊んでいない曲は最後）
 };
 struct JacketManager{
     std::unordered_map<std::string, SDL_Texture*> cache;  // 譜面パス → テクスチャ（読込失敗は nullptr）
@@ -128,6 +138,8 @@ static SortKey   g_songSortKey = SortKey::Title;
 static bool      g_songSortDesc = false;
 
 static const SDL_Rect SORT_WIN = {830, 80, 290, 120};
+static const int    SELECT_PANEL_SPLIT_X = 1135;   // 球の中のウィンドウ：これより左が左のパネル、右が右のパネル（曲の一覧）
+static const double SELECT_PANEL_SPREAD  = 1.25;   // 横の位置を何倍に広げて、まわりに置くか
 
 static int    g_listDiffCursor = 0;
 static int    g_diffPrevCursor = 0;
@@ -153,6 +165,83 @@ struct SortOverlay{
     bool   desc = false;
 };
 static constexpr double SORT_CLOSE_MS = 260.0;
+
+// =====================================================================
+//  見回した向きを、元の整った向きに戻す（星座が平らに整って見える向き：yaw = 0・pitch = SPHERE_START_PITCH）
+//    ・ディレクトリ（ジャンル・ALL のまとまり）を開いたとき
+//    ・真ん中の Cube を押したとき（向きがずれているときだけ。ずれていなければ、今まで通りの Cube の動き）
+//    CAM_RESET_MS かけて、今の向きから元の向きへなめらかに回す（始めと終わりをゆっくり）。
+//    yaw は何周も回っていることがあるので、近い方の回り方で戻す。戻している途中に背景をつかんだら、そこでやめる
+//    戻すときは、背景の球の「離した後も回り続ける動き」（慣性 vYaw・vPitch）と「吸い付き」（SphereBackdrop.h）を止める。
+//    止めないと、戻し終わった後に残った慣性で少し回ったり、途中で別の吸い付く先へ引っぱられたりする
+// =====================================================================
+static constexpr double CAM_RESET_MS  = 450.0;
+static constexpr double CAM_RESET_EPS = 0.01;   // これより小さいずれは「整っている」とみなす（ラジアン）
+struct CamReset{ bool active = false; Uint32 tick = 0; double yaw0 = 0.0, pitch0 = 0.0; };
+static CamReset g_camReset;
+static double camYawDiff(){   // 今の yaw と 0 の差（−π〜π）
+    return std::remainder(g_sphereCam.yaw, 2.0 * 3.14159265358979);
+}
+static bool camIsOff(){
+    return std::fabs(camYawDiff()) > CAM_RESET_EPS || std::fabs(g_sphereCam.pitch - SPHERE_START_PITCH) > CAM_RESET_EPS;
+}
+// 背景の球の慣性と吸い付きを止める（つかんでいるときは触らない）
+static void camStopMotion(){
+    g_sphereCam.vYaw = g_sphereCam.vPitch = 0.0;
+    g_sphereSnapping = g_sphereFocusing = false;
+}
+static void startCamReset(){
+    if(g_sphereCam.dragging) return;
+    camStopMotion();
+    if(!camIsOff()){ g_camReset.active = false; return; }
+    g_camReset.active = true;
+    g_camReset.tick = SDL_GetTicks();
+    g_camReset.yaw0 = camYawDiff();
+    g_camReset.pitch0 = g_sphereCam.pitch;
+}
+// 毎フレーム呼ぶ（描く前）
+static void updateCamReset(){
+    if(!g_camReset.active) return;
+    if(g_sphereCam.dragging){ g_camReset.active = false; return; }   // つかんだらやめる
+    camStopMotion();   // 戻している間は、慣性・吸い付きで向きが動かないように
+    double t = std::clamp((SDL_GetTicks() - g_camReset.tick) / CAM_RESET_MS, 0.0, 1.0);
+    const double e = t < 0.5 ? 4.0 * t * t * t : 1.0 - std::pow(-2.0 * t + 2.0, 3.0) / 2.0;
+    g_sphereCam.yaw   = g_camReset.yaw0 * (1.0 - e);
+    g_sphereCam.pitch = g_camReset.pitch0 + (SPHERE_START_PITCH - g_camReset.pitch0) * e;
+    if(t >= 1.0){
+        g_camReset.active = false;
+        g_sphereCam.yaw = 0.0;
+        g_sphereCam.pitch = SPHERE_START_PITCH;
+        camStopMotion();
+    }
+}
+
+// =====================================================================
+//  まだ解放していない曲
+//    ・曲のカードを少し暗く出す（draw_SongList）
+//    ・遊ぼうとすると「楽曲を解放する必要があります。」のウィンドウを、ほかのウィンドウと同じく Cube から作り出す。
+//      [SHOP へ行く] で SHOP 画面（その曲のフォルダの曲の一覧を開いて、その曲を選んだ状態）へ、[行かない] で閉じる（グリッチで消える）
+//    ・曲は 1 曲ずつ、またはフォルダごとまとめて買う（ShopData.h）。この画面に入るたびに読み直す（SHOP で買って戻ってきたときのため）
+// =====================================================================
+static ShopCatalog g_shopCat;
+static ShopSave    g_shopSv;
+static bool songLocked(const SongInfo& s){
+    return !isShopSongUnlocked(g_shopCat, g_shopSv, s.folder, s.shopId);
+}
+
+struct LockAsk{
+    bool   open = false;
+    bool   closing = false;
+    Uint32 openTick = 0;
+    Uint32 closeTick = 0;
+    int    cursor = 0;            // 0 = SHOP へ行く、1 = 行かない
+    std::string folder;           // 遊ぼうとした曲のフォルダ（ジャンル）
+    std::string title;            // 遊ぼうとした曲
+    std::string shopId;           //   その SHOP での名前
+};
+static constexpr SDL_Rect LOCK_WIN = {SCREEN_W / 2 - 470, 340, 940, 340};
+static SDL_Rect g_hitLockBtn[2] = {};
+static SDL_Texture* g_lockLayer = nullptr;
 
 static bool pointIn(const SDL_Rect& r, int x, int y){
     return r.w > 0 && r.h > 0 && x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
@@ -211,8 +300,6 @@ class SelectBackground;
 void draw_Jacket(SDL_Renderer* renderer, TTF_Font* labelFont, JacketManager& jm, const SongInfo& song, SelectMode currentMode,
                  SelectBackground& blurSource);
 void destroySongLayer();
-void draw_CubeWindow(SDL_Renderer* renderer, TTF_Font* font, TTF_Font* labelFont, float cubeX, float cubeY);
-void destroyCubeWindow();
 static void clearTextCache();
 static bool hitBandLeftEdge(const JacketManager& jm, int mx, int my);
 static double bandLoadTravel();
@@ -228,6 +315,39 @@ std::vector<GenreInfo> buildSortedCategories(const std::vector<GenreInfo>& base,
 void draw_SortWindow(SDL_Renderer* renderer, TTF_Font* font, TTF_Font* labelFont, bool songMode, bool overlayOpen);
 void draw_SortOverlay(SDL_Renderer* renderer, TTF_Font* font, TTF_Font* labelFont, const SortOverlay& ov);
 void destroySortLayers();
+void draw_LockAsk(SDL_Renderer* renderer, TTF_Font* font, TTF_Font* labelFont, const LockAsk& ask);
+// 星座の選曲（ファイルの最後）
+// 星の種類：ジャンル・曲・まとまり（ALL の 10 曲以上）・並べ替えの選択肢（上の段：方式、下の段：昇順／降順）
+enum class StarKind{ Genre, Song, Group, SortMethod, SortOrder };
+struct StarHit{ int index; SDL_FRect rect; StarKind kind; };
+struct StarSnap{ float x, y, size; SDL_Texture* img; float alpha; bool orbit; };
+struct StarState{
+    std::vector<StarHit> hits;      // このフレームで描いた星の押せる所（手前の星が後ろ）
+    float genreX = 0, genreY = 0;   // 選んでいるジャンルの星の画面の位置（押したとき、ここから真ん中へ寄る）
+    std::vector<StarSnap> snap;     // 最後に描いた星（入れ替わるとき、ここから分解して Cube へ吸い込まれる）
+    Uint32 transTick = 0;           // 入れ替わりの始まり（0 = 入れ替わりなし）：今の星が吸い込まれてから、新しい星が霧散する
+    // ALL
+    int  allPage = 0;               // 何ページ目か（1 ページにまとまり 3 つ）
+    int  allPages = 1;
+    int  allExpand = -1;            // 開いているまとまり（10 曲以上のまとまりを押したとき。−1 = 開いていない）
+    std::string allExpandName;
+    std::vector<int> visibleSongs;  // 今見えている曲（キーで選ぶ順）
+    unsigned pickSeed = 1;          // ALL のピックアップ曲を選ぶ種（星が入れ替わるたびに変わる）
+    // 並べ替え
+    bool sortOpen = false;          // 並べ替えの選択肢を出しているか（曲の星は一時的に消える）
+};
+void draw_Constellation(SDL_Renderer* renderer, TTF_Font* labelFont, JacketManager& jm, std::vector<GenreInfo>& categories,
+                        int genreCursor, int songCursor, bool songMode, double songEl, double genreEl,
+                        float fromX, float fromY, int hover, double leaveQ, StarState& st,
+                        SortKey sortKey, bool sortDesc, int diffCursor);
+void draw_SortMark(SDL_Renderer* renderer, TTF_Font* labelFont, bool songMode, SortKey key, bool desc, bool open);
+void draw_AllArrows(SDL_Renderer* renderer, TTF_Font* font, TTF_Font* labelFont, const StarState& st);
+static SDL_Rect g_hitSortMark = {0, 0, 0, 0}, g_hitAllPrev = {0, 0, 0, 0}, g_hitAllNext = {0, 0, 0, 0};
+static std::vector<int>* g_allVisibleSongs = nullptr;   // ALL：キーで選べる曲（今見えている曲。moveCursor が使う）
+void draw_SongWindow(SDL_Renderer* renderer, TTF_Font* font, TTF_Font* labelFont, JacketManager& jm,
+                     const SongInfo& song, int diffIndex, bool autoplay, double openMs);
+void destroySongWindow();
+static SDL_Rect g_hitPlay = {0, 0, 0, 0}, g_hitAuto = {0, 0, 0, 0}, g_hitPreviewBtn = {0, 0, 0, 0}, g_hitSetting = {0, 0, 0, 0};   // 曲のウィンドウのボタン
 
 //メイン関数
 // ジャンルの中で一番時期が早い曲（譜面ファイルの更新日時が一番古い曲）の番号。曲が無ければ -1
@@ -241,7 +361,15 @@ static int earliestSongIndex(const GenreInfo& genre){
 }
 
 GameScene selectSongScene(SDL_Window* window, SDL_Renderer* renderer, std::string& outSelectedScorePath, int& outSelectedDifficulty, PlayerSettings& playerSettings, bool& outAutoplay, SDL_Texture* targetTex){
-    const std::vector<GenreInfo> baseCategories = scanScoreFolder("scores");
+    const std::vector<GenreInfo> baseCategories = [](){
+        std::vector<GenreInfo> b = scanScoreFolder("scores");
+        int order = 0;
+        for(auto& g : b) for(auto& song : g.songList) song.baseOrder = order++;   // 並べ替えの「デフォルト」（フォルダの順）
+        return b;
+    }();
+    g_shopCat = loadShopCatalog();
+    g_shopSv  = loadShopSave();
+    LockAsk lockAsk;
     if(baseCategories.empty()){
         std::cout << "[エラー]曲がねぇ\n";
         return GameScene::Shutdown;
@@ -256,7 +384,7 @@ GameScene selectSongScene(SDL_Window* window, SDL_Renderer* renderer, std::strin
             all.songList.insert(all.songList.end(), genre.songList.begin(), genre.songList.end());
         }
         int unusedCursor = 0;
-        sortAllSongs(all, SortKey::Title, false, 0, unusedCursor);
+        sortAllSongs(all, SortKey::Default, false, 0, unusedCursor);   // ALL もフォルダの順から
         categories.insert(categories.begin(), all);
     }
 
@@ -477,6 +605,15 @@ GameScene selectSongScene(SDL_Window* window, SDL_Renderer* renderer, std::strin
             genreCursor = (genreCursor + dir + n) % n;
         }
         else if(currentMode == SelectMode::SelectSong){
+            // ALL：今見えている曲（このページ・開いているまとまり）の中だけで選ぶ
+            if(categories[genreCursor].isAll && g_allVisibleSongs && !g_allVisibleSongs->empty()){
+                const auto& vis = *g_allVisibleSongs;
+                int k = 0;
+                for(size_t i = 0; i < vis.size(); i++) if(vis[i] == songCursor) k = static_cast<int>(i);
+                const int n = static_cast<int>(vis.size());
+                songCursor = vis[(k + dir + n) % n];
+                return;
+            }
             int n = static_cast<int>(categories[genreCursor].songList.size());
             songCursor = (songCursor + dir + n) % n;
         }
@@ -525,12 +662,75 @@ GameScene selectSongScene(SDL_Window* window, SDL_Renderer* renderer, std::strin
     constexpr double BG_IN_MS     = 600.0;   //                         背景が変わる長さ
     constexpr double TO_MENU_MS   = 260.0;   // メニューへ戻るとき：ジャンルのウィンドウが消える・背景が戻る長さ
     const bool fromMenu = (g_sceneHandoff == SceneHandoff::MenuToSelect);
+    // 背景の球：メニュー以外（リザルトなど）から来たときは、Cube のレーザーで作り直す（メニューから来たときは、もうできている）
+    if(!fromMenu) sphereStartReveal(150.0);
     g_sceneHandoff = SceneHandoff::None;
     const Uint32 sceneEnterTick = SDL_GetTicks();
     bool toMenu = false;                     // メニューへ戻る途中か
     Uint32 toMenuTick = 0;
 
     // 🌟 追加: ランキング表示
+
+    // ===== 星座の選曲の状態 =====
+    StarState stars;
+    bool   songWinOpen = false;           // 曲のウィンドウを開いているか
+    Uint32 songWinTick = 0;               // 開いた時刻（Cube から作り出す）
+    bool   autoplayOn = false;            // 曲のウィンドウの AUTO
+    SelectMode lastMode = currentMode;
+    Uint32 songModeTick = SDL_GetTicks() - 100000;   // 曲の星座に入った時刻（ジャンルの星が寄って開く → 曲の枝が伸びる）
+    Uint32 genreModeTick = SDL_GetTicks();           // ジャンルの星座になった時刻（Cube から枝が伸びる）
+    float  expandFromX = 0.0f, expandFromY = 0.0f;   // 押したジャンルの星の位置
+    auto openSongWin = [&](){
+        songWinOpen = true;
+        songWinTick = SDL_GetTicks();
+    };
+    // 星の入れ替え：今の星が Cube に吸い込まれてから、新しい星が霧散する
+    auto restartStars = [&](){ stars.transTick = SDL_GetTicks(); stars.pickSeed = SDL_GetTicks() | 1u; };
+    auto inAllSongs = [&](){
+        return currentMode == SelectMode::SelectSong && categories[genreCursor].isAll && !categories[genreCursor].isTutorial;
+    };
+    // ALL のページをめくる（d = +1 / −1。最後の次は最初へ）
+    auto changeAllPage = [&](int d){
+        if(!inAllSongs() || stars.sortOpen || songWinOpen) return;
+        if(stars.allExpand >= 0){ stars.allExpand = -1; restartStars(); return; }
+        if(stars.allPages <= 1) return;
+        stars.allPage = (stars.allPage + d + stars.allPages) % stars.allPages;
+        restartStars();
+    };
+    // 並べ替えの選択肢を出す／しまう
+    auto toggleSortMarks = [&](){
+        if(categories[genreCursor].isTutorial && currentMode == SelectMode::SelectSong) return;
+        stars.sortOpen = !stars.sortOpen;
+        songWinOpen = false;
+        restartStars();
+    };
+    // 方式を決める（曲の星座：デフォルト・レベル・曲名・スコア、ジャンルの星座：ジャンルの並べ方）
+    static const SortKey SORT_KEY_ORDER[4] = {SortKey::Default, SortKey::Level, SortKey::Title, SortKey::Score};
+    auto chooseSortMethod = [&](int i){
+        if(currentMode == SelectMode::SelectSong){
+            sortKey = SORT_KEY_ORDER[std::clamp(i, 0, 3)];
+            applySongSort();
+            stars.allPage = 0;
+            stars.allExpand = -1;
+        }
+        else{
+            g_genreSort = static_cast<GenreSort>(std::clamp(i, 0, 2));
+            rebuildCategories();
+        }
+    };
+    auto sortMethodIndex = [&]() -> int{
+        if(currentMode != SelectMode::SelectSong) return static_cast<int>(g_genreSort);
+        for(int i = 0; i < 4; i++) if(SORT_KEY_ORDER[i] == sortKey) return i;
+        return 0;
+    };
+    auto chooseSortOrder = [&](bool desc){
+        if(currentMode != SelectMode::SelectSong || sortDescending == desc) return;
+        sortDescending = desc;
+        applySongSort();
+        stars.allPage = 0;
+        stars.allExpand = -1;
+    };
+    spherePanelsBegin();   // ウィンドウ（パネル）は使わないが、最初の向きへ吸い付くように
 
     while(running){
         // メニューへ戻る動きが終わったら、メニューへ
@@ -614,7 +814,50 @@ GameScene selectSongScene(SDL_Window* window, SDL_Renderer* renderer, std::strin
                 running = false;
                 nextScene = GameScene::Shutdown;
             }
+            sphereHandleEvent(e);   // 背景の球をつかんでいる間の動き・離したとき（SphereBackdrop.h）
             if(toMenu) continue;   // メニューへ戻る途中は操作を受け付けない
+
+            // 「楽曲を解放する必要があります」のウィンドウ：←→ で選ぶ・ENTER で決定・ESC で閉じる（マウスも）
+            if(lockAsk.open){
+                if(lockAsk.closing) continue;
+                auto decideLock = [&](){
+                    if(lockAsk.cursor == 0){
+                        // SHOP へ：戻ってきたとき同じ曲を選んでいるように覚えておく
+                        g_selectMemory.hasLast = true;
+                        g_selectMemory.genreName = categories[genreCursor].genreName;
+                        g_selectMemory.scorePath = categories[genreCursor].songList[songCursor].scorePath;
+                        g_selectMemory.difficultyCursor = difficultyCursor;
+                        g_shopReturnScene = GameScene::Select;
+                        g_shopFocusFolder = lockAsk.folder;
+                        g_shopFocusSong = lockAsk.shopId;
+                        nextScene = GameScene::Shop;
+                        running = false;
+                    }
+                    else{
+                        lockAsk.closing = true;
+                        lockAsk.closeTick = SDL_GetTicks();
+                    }
+                };
+                if(e.type == SDL_KEYDOWN && !e.key.repeat){
+                    switch(e.key.keysym.sym){
+                        case SDLK_LEFT:  lockAsk.cursor = 0; break;
+                        case SDLK_RIGHT: lockAsk.cursor = 1; break;
+                        case SDLK_RETURN:
+                        case SDLK_KP_ENTER: decideLock(); break;
+                        case SDLK_ESCAPE: lockAsk.cursor = 1; decideLock(); break;
+                        default: break;
+                    }
+                }
+                else if(e.type == SDL_MOUSEMOTION){
+                    for(int b = 0; b < 2; b++) if(pointIn(g_hitLockBtn[b], e.motion.x, e.motion.y)) lockAsk.cursor = b;
+                }
+                else if(e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT){
+                    for(int b = 0; b < 2; b++){
+                        if(pointIn(g_hitLockBtn[b], e.button.x, e.button.y)){ lockAsk.cursor = b; decideLock(); break; }
+                    }
+                }
+                continue;
+            }
 
             if(sortOv.open){
                 if(sortOv.closing) continue;
@@ -644,25 +887,106 @@ GameScene selectSongScene(SDL_Window* window, SDL_Renderer* renderer, std::strin
                 continue;
             }
 
+            // 並べ替えの選択肢を出している間のキー：←→ 方式、↑↓ 昇順／降順、ENTER・ESC でしまう
+            if(stars.sortOpen && e.type == SDL_KEYDOWN && !settings.isOpen() && !e.key.repeat){
+                const bool songMode = (currentMode == SelectMode::SelectSong);
+                const int nm = songMode ? 4 : 3;
+                switch(e.key.keysym.sym){
+                    case SDLK_LEFT:  chooseSortMethod((sortMethodIndex() + nm - 1) % nm); break;
+                    case SDLK_RIGHT: chooseSortMethod((sortMethodIndex() + 1) % nm); break;
+                    case SDLK_UP:    chooseSortOrder(false); break;
+                    case SDLK_DOWN:  chooseSortOrder(true); break;
+                    case SDLK_RETURN:
+                    case SDLK_KP_ENTER:
+                    case SDLK_ESCAPE: toggleSortMarks(); break;
+                    default: break;
+                }
+                continue;
+            }
+
             // 真ん中の立方体をクリック：台座と立方体が勢いよく回り、Cube の数のウィンドウを開く／閉じる
             if(e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT && !settings.isOpen()){
                 const int mx = e.button.x, my = e.button.y;
                 const bool songMode = (currentMode == SelectMode::SelectSong);
-                if(pointIn(g_hitSort, mx, my)){
-                    openSortOverlay();
+                // 真ん中の立方体の当たり判定：このクリックの位置（e.button）で調べる
+                //   ※ 前は g_sphereRawX/Y を使っていたが、この画面では sphereMapEvent を呼んでいないので、その値が更新されず
+                //     （メニュー画面で最後にクリックした位置のまま）、Cube を押しても当たらなかった。
+                //     選曲画面は球の上にパネルを貼っていない（spherePanelAdd を呼ばない）ので、e.button の位置がそのまま本当の画面の位置
+                const bool cubeHit = hitShowcaseCube(mx, my);
+                if(!cubeHit && !songWinOpen && pointIn(g_hitSortMark, mx, my)){
+                    toggleSortMarks();   // 並べ替えのマーク：星を一時的に吸い込んで、方式・昇順／降順の星を出す（もう一度押すと戻る）
                 }
-                else if(hitShowcaseCube(mx, my)){
+                else if(!cubeHit && !songWinOpen && pointIn(g_hitAllPrev, mx, my)){
+                    changeAllPage(-1);   // ALL：前のページ
+                }
+                else if(!cubeHit && !songWinOpen && pointIn(g_hitAllNext, mx, my)){
+                    changeAllPage(+1);   // ALL：次のページ
+                }
+                else if(cubeHit && !songWinOpen && camIsOff()){
+                    // Cube を押す（見回して向きがずれているとき）：元の整った向きへ戻す
+                    startCamReset();
+                    g_showcase.boost = std::min(SPIN_BOOST_MAX, g_showcase.boost + SPIN_BOOST_ADD);
+                }
+                else if(cubeHit && (songMode || stars.sortOpen) && !songWinOpen){
+                    // Cube を押す：並べ替えの選択肢をしまう → 開いたまとまりを閉じる → 曲の星を Cube に吸い込んで、ジャンルの星座へ戻る
+                    pushKey(SDLK_ESCAPE);
+                }
+                else if(cubeHit){
                     countShowcaseClick();   // 0.3 秒以内の連打を数える（20 回で十二面体）
                     g_showcase.boost = std::min(SPIN_BOOST_MAX, g_showcase.boost + SPIN_BOOST_ADD);
                     g_showcase.windowOpen = !g_showcase.windowOpen;
                 }
-                else if(songMode && hitBandLeftEdge(jackets, mx, my)){
-                    jackets.dragging = true;          // 帯の左の辺をつかんだ → ロード開始
-                    jackets.dragStartX = static_cast<float>(mx);
-                    jackets.load = 0.0;
+                else if(songWinOpen){
+                    // 曲のウィンドウ：ボタン・難易度のマーク。ウィンドウの外を押すと閉じる
+                    if(pointIn(g_hitPlay, mx, my))            pushKey(SDLK_RETURN);
+                    else if(pointIn(g_hitAuto, mx, my))       autoplayOn = !autoplayOn;
+                    else if(pointIn(g_hitPreviewBtn, mx, my)) currentPlayPath.clear();   // 試聴を最初から鳴らし直す
+                    else if(pointIn(g_hitSetting, mx, my))    settings.open(playerSettings);
+                    else{
+                        bool onMark = false;
+                        const auto& diffs = categories[genreCursor].songList[songCursor].difficulties;
+                        for(size_t mi = 0; mi < g_hitDiffMarks.size(); mi++){
+                            if(pointIn(g_hitDiffMarks[mi], mx, my)){
+                                onMark = true;
+                                if(mi < diffs.size()) setDifficulty(diffKeyAt(diffs, mi));
+                                break;
+                            }
+                        }
+                        if(!onMark && !pointIn(SDL_Rect{360, 90, 1200, 830}, mx, my)) songWinOpen = false;
+                    }
                 }
-                else if(!songMode && pointIn(g_hitGenre, mx, my)) pushKey(SDLK_RETURN);   // ジャンルを決定
-                else if(songMode && pointIn(g_hitSong, mx, my))   pushKey(SDLK_RETURN);   // 曲を決定（プレイへ）
+                else{
+                    // 星を押す（手前の星から調べる）：ジャンル → 曲の星座へ、曲 → 曲のウィンドウ
+                    int hitStar = -1;
+                    StarKind hitKind = StarKind::Genre;
+                    for(auto it = stars.hits.rbegin(); it != stars.hits.rend(); ++it){
+                        const SDL_FRect& r = it->rect;
+                        if(mx >= r.x && mx < r.x + r.w && my >= r.y && my < r.y + r.h){ hitStar = it->index; hitKind = it->kind; break; }
+                    }
+                    if(hitStar >= 0 && hitKind == StarKind::SortMethod){
+                        chooseSortMethod(hitStar);
+                    }
+                    else if(hitStar >= 0 && hitKind == StarKind::SortOrder){
+                        chooseSortOrder(hitStar == 1);
+                    }
+                    else if(hitStar >= 0 && hitKind == StarKind::Group){
+                        stars.allExpand = hitStar;   // 10 曲以上のまとまり：その曲だけの星座を開く
+                        restartStars();
+                        startCamReset();             // 開くときは、元の整った向きに戻す
+                    }
+                    else if(hitStar >= 0 && hitKind == StarKind::Genre && !songMode){
+                        genreCursor = hitStar;
+                        pushKey(SDLK_RETURN);
+                    }
+                    else if(hitStar >= 0 && hitKind == StarKind::Song && songMode){
+                        songCursor = hitStar;
+                        openSongWin();
+                    }
+                    else{
+                        g_camReset.active = false;  // 向きを戻している途中でも、つかんだらそこでやめる
+                        sphereDragBegin(mx, my);   // 何も無い所：背景の球をつかんで見回す
+                    }
+                }
             }
             if(e.type == SDL_MOUSEMOTION && !jackets.dragging && currentMode == SelectMode::SelectSong && !settings.isOpen()){
                 for(size_t mi = 0; mi < g_hitDiffMarks.size(); mi++){
@@ -715,7 +1039,14 @@ GameScene selectSongScene(SDL_Window* window, SDL_Renderer* renderer, std::strin
 
                 switch(e.key.keysym.sym){
                     case SDLK_ESCAPE:{
-                        if(currentMode == SelectMode::SelectSong){
+                        if(songWinOpen){
+                            songWinOpen = false;   // 曲のウィンドウを閉じて、曲の星座へ
+                        }
+                        else if(inAllSongs() && stars.allExpand >= 0){
+                            stars.allExpand = -1;   // 開いたまとまりを閉じて、まとまりの一覧へ
+                            restartStars();
+                        }
+                        else if(currentMode == SelectMode::SelectSong){
                             currentMode = SelectMode::SelectGenre;
                             songCursor = 0;
                         }
@@ -739,7 +1070,11 @@ GameScene selectSongScene(SDL_Window* window, SDL_Renderer* renderer, std::strin
 
                     case SDLK_LEFT:
                     case SDLK_RIGHT:{
-                        if(currentMode == SelectMode::SelectGenre) break;
+                        // 星座の中では ←→ も星を選ぶ。曲のウィンドウを開いているときだけ難易度を変える
+                        if(currentMode == SelectMode::SelectGenre || !songWinOpen){
+                            moveCursor(e.key.keysym.sym == SDLK_RIGHT ? +1 : -1);
+                            break;
+                        }
 
                         const auto& diffs = categories[genreCursor].songList[songCursor].difficulties;
                         if(diffs.empty()) break;
@@ -766,7 +1101,24 @@ GameScene selectSongScene(SDL_Window* window, SDL_Renderer* renderer, std::strin
                             cursorMoved = true;
                         }
                         else if(currentMode == SelectMode::SelectSong){
+                            // 曲の星座：まず曲のウィンドウを開く。ウィンドウでもう一度 ENTER（PLAY）でプレイ
+                            if(!songWinOpen){
+                                // ALL：今見えている曲が無い（まとめた星だけのページ）ときは、何もしない
+                                if(inAllSongs() && std::find(stars.visibleSongs.begin(), stars.visibleSongs.end(), songCursor) == stars.visibleSongs.end()) break;
+                                openSongWin();
+                                break;
+                            }
                             const SongInfo& song = categories[genreCursor].songList[songCursor];
+                            if(songLocked(song)){
+                                // まだ解放していない：遊ばずに「解放する必要があります」のウィンドウを出す
+                                lockAsk = LockAsk{};
+                                lockAsk.open = true;
+                                lockAsk.openTick = SDL_GetTicks();
+                                lockAsk.folder = song.folder;
+                                lockAsk.title = song.title;
+                                lockAsk.shopId = song.shopId;
+                                break;
+                            }
                             outSelectedScorePath = song.scorePath;
 
                             if(song.difficulties.empty()){
@@ -779,7 +1131,7 @@ GameScene selectSongScene(SDL_Window* window, SDL_Renderer* renderer, std::strin
                             }
 
                             SDL_Keymod mod = SDL_GetModState();
-                            outAutoplay = (mod & KMOD_CTRL) != 0;   // Ctrl+ENTER でオートプレイ
+                            outAutoplay = (mod & KMOD_CTRL) != 0 || autoplayOn;   // Ctrl+ENTER・AUTO ボタンでオートプレイ
                             g_selectMemory.hasLast = true;
                             g_selectMemory.genreName = categories[genreCursor].genreName;
                             g_selectMemory.scorePath = song.scorePath;
@@ -809,17 +1161,17 @@ GameScene selectSongScene(SDL_Window* window, SDL_Renderer* renderer, std::strin
 
                     case SDLK_F3:
                     case SDLK_F4:{
-                        if(currentMode != SelectMode::SelectSong || categories[genreCursor].isTutorial) break;
+                        if(currentMode != SelectMode::SelectSong || categories[genreCursor].isTutorial || songWinOpen) break;
 
-                        if(e.key.keysym.sym == SDLK_F3){
-                            sortKey = (sortKey == SortKey::Title) ? SortKey::Level : SortKey::Title;
-                        }
-                        else{
-                            sortDescending = !sortDescending;
-                        }
-                        applySongSort();
+                        // F3：デフォルト → レベル → 曲名 → スコア → … 　F4：昇順 ⇔ 降順
+                        if(e.key.keysym.sym == SDLK_F3) chooseSortMethod((sortMethodIndex() + 1) % 4);
+                        else                            chooseSortOrder(!sortDescending);
+                        if(inAllSongs()) restartStars();
                         break;
                     }
+
+                    case SDLK_PAGEUP:   changeAllPage(-1); break;
+                    case SDLK_PAGEDOWN: changeAllPage(+1); break;
                 }
                 
                 (void)cursorMoved;
@@ -878,12 +1230,20 @@ GameScene selectSongScene(SDL_Window* window, SDL_Renderer* renderer, std::strin
             }
         }
 
+        // 球の中にいるような線（SphereBackdrop.h）：ぼかしより手前で、ほかの物より奥。メニューの背景と同じなので、つなぎの色の上に描く
+        {
+            float ox, oy;
+            showcaseCubeCenter(ox, oy);   // レーザーは Cube の中心から
+            updateCamReset();             // 元の整った向きへ戻している途中なら、背景・Cube・星座が同じ向きになるよう、描く前に進める
+            drawSphereBackdrop(renderer, 1.0f, ox, oy);
+        }
+
         // 画面の真ん中の奥：回る台座と立方体（一覧などより先に描くので、一番奥になる）
         draw_CubeShowcase(renderer);
 
         if(currentMode == SelectMode::SelectSong && (categories[genreCursor].isAll || g_songSortChosen) && !categories[genreCursor].isTutorial){
             songPanel.title = std::string("MUSIC / ")
-                            + (sortKey == SortKey::Title ? "TITLE" : "LEVEL")
+                            + (sortKey == SortKey::Title ? "TITLE" : sortKey == SortKey::Level ? "LEVEL" : sortKey == SortKey::Score ? "SCORE" : "DEFAULT")
                             + (sortDescending ? " DESC" : " ASC")
                             + "  [F3/F4]";
         }
@@ -891,25 +1251,77 @@ GameScene selectSongScene(SDL_Window* window, SDL_Renderer* renderer, std::strin
             songPanel.title = "MUSIC";
         }
 
-        g_hitGenre = g_hitSong = g_hitDiffL = g_hitDiffR = SDL_Rect{0, 0, 0, 0};   // このフレームで描いた物だけ押せる
-        g_listDiffCursor = difficultyCursor;
-        draw_ListsInPanels(renderer, font, label_font, categories, genreCursor, songCursor,
-                           currentMode, genrePanel, songPanel);
+        // ===== 星座（ジャンル・曲の星）=====
+        spherePanelsBegin();   // 最初の向きへ吸い付く（範囲の外ならその場に留まる）
+        if(currentMode != lastMode){
+            stars.sortOpen = false;
+            stars.allExpand = -1;
+            if(currentMode == SelectMode::SelectSong){
+                startCamReset();              // ディレクトリを開くときは、元の整った向きに戻す
+                songModeTick = SDL_GetTicks();
+                expandFromX = stars.genreX;   // 押したジャンルの星の今の位置から、真ん中へ寄る
+                expandFromY = stars.genreY;
+                stars.transTick = 0;          // ジャンルの星が寄ってはじける、いつもの入り方
+                stars.pickSeed = SDL_GetTicks() | 1u;   // ALL のピックアップ曲を選び直す
+                stars.allPage = 0;
+            }
+            else{
+                genreModeTick = SDL_GetTicks();
+                songWinOpen = false;
+                restartStars();   // 曲の星が分解して Cube に吸い込まれてから、ジャンルの星座が出てくる
+            }
+            lastMode = currentMode;
+        }
+        {
+            int hover = -1;
+            int hmx = 0, hmy = 0;
+            SDL_GetMouseState(&hmx, &hmy);
+            if(!songWinOpen){
+                for(auto it = stars.hits.rbegin(); it != stars.hits.rend(); ++it){
+                    const SDL_FRect& r = it->rect;
+                    if(hmx >= r.x && hmx < r.x + r.w && hmy >= r.y && hmy < r.y + r.h){
+                        // 曲・ジャンルは番号のまま、ほかは負の番号（曲の番号と重ならないように）
+                        switch(it->kind){
+                            case StarKind::SortMethod: hover = -100 - it->index; break;
+                            case StarKind::SortOrder:  hover = -200 - it->index; break;
+                            case StarKind::Group:      hover = -1000 - it->index; break;
+                            default:                   hover = it->index; break;
+                        }
+                        break;
+                    }
+                }
+            }
+            // メニューへ戻る途中：ジャンルの星が分解して Cube へ吸い込まれる
+            const double leaveQ = toMenu ? std::clamp(1.0 - g_genreAppear, 0.0, 1.0) : 0.0;
+            draw_Constellation(renderer, label_font, jackets, categories, genreCursor, songCursor,
+                               currentMode == SelectMode::SelectSong,
+                               static_cast<double>(SDL_GetTicks() - songModeTick), static_cast<double>(SDL_GetTicks() - genreModeTick),
+                               expandFromX, expandFromY, hover, leaveQ, stars, sortKey, sortDescending, difficultyCursor);
+            g_allVisibleSongs = &stars.visibleSongs;
+            // ALL：選んでいる曲が今のページに無ければ、ページの最初の曲を選ぶ
+            if(inAllSongs() && !stars.visibleSongs.empty() && !songWinOpen &&
+               std::find(stars.visibleSongs.begin(), stars.visibleSongs.end(), songCursor) == stars.visibleSongs.end()){
+                songCursor = stars.visibleSongs.front();
+            }
+        }
         g_hitSort = SDL_Rect{0, 0, 0, 0};
         g_listDiffCursor = difficultyCursor;
-        draw_SortWindow(renderer, font, label_font, currentMode == SelectMode::SelectSong, sortOv.open);
-        draw_Jacket(renderer, label_font, jackets, categories[genreCursor].songList[songCursor], currentMode, selectBg);
+        // 並べ替えのマーク（右上）と、ALL のページの矢印（Cube の左右）
+        g_hitSortMark = g_hitAllPrev = g_hitAllNext = SDL_Rect{0, 0, 0, 0};
+        if(!songWinOpen && !toMenu && !(currentMode == SelectMode::SelectSong && categories[genreCursor].isTutorial)){
+            draw_SortMark(renderer, label_font, currentMode == SelectMode::SelectSong, sortKey, sortDescending, stars.sortOpen);
+        }
+        if(inAllSongs() && !songWinOpen && !stars.sortOpen) draw_AllArrows(renderer, font, label_font, stars);
 
-        draw_JacketVisualizer(renderer, jackets, visualizer);
-
-        if(detailAnimation > 0.001){
+        // ===== 曲のウィンドウ =====
+        g_hitDiffMarks.clear();
+        if(songWinOpen && currentMode == SelectMode::SelectSong){
             const SongInfo& song = categories[genreCursor].songList[songCursor];
-            int diffIndex = diffIndexNear(song.difficulties, difficultyCursor);
-            const DifficultyInfo* diff = song.difficulties.empty() ? nullptr : &song.difficulties[diffIndex];
-
-            // 難易度・情報のウィンドウ：曲選択になった瞬間は Cube から作り出す（それ以外はいつも通りのスライド）
-            draw_DetailWindows(renderer, font, label_font, song, diffIndex, diff, detailAnimation, diffSlide, chartAnimation,
-                               currentMode == SelectMode::SelectSong);
+            draw_SongWindow(renderer, font, label_font, jackets, song, diffIndexNear(song.difficulties, difficultyCursor),
+                            autoplayOn, static_cast<double>(SDL_GetTicks() - songWinTick));
+        }
+        else{
+            g_hitPlay = g_hitAuto = g_hitPreviewBtn = g_hitSetting = SDL_Rect{0, 0, 0, 0};
         }
 
         // 右下の操作説明（今のモードで使えるキーだけを出す）
@@ -918,10 +1330,11 @@ GameScene selectSongScene(SDL_Window* window, SDL_Renderer* renderer, std::strin
             const bool songMode = (currentMode == SelectMode::SelectSong);
             const bool sortable = songMode && !categories[genreCursor].isTutorial;
             const std::string line1 = songMode
-                ? "[↑↓]:曲を選ぶ   [←→]:難易度   [ENTER]:プレイ   [Ctrl+ENTER]:オートプレイ"
-                : "[↑↓]:ジャンルを選ぶ   [ENTER]:決定";
+                ? "[↑↓←→]:曲を選ぶ   [ENTER]:曲のウィンドウ   [ドラッグ]:見回す"
+                : "[↑↓←→]:ジャンルを選ぶ   [ENTER]:決定   [ドラッグ]:見回す";
             //   [F1]:譜面作成 は曲を選んでいるときだけ出す（選んでいる曲の譜面を開くため）
-            const std::string line2 = std::string(sortable ? "[F3/F4]:並べ替え   " : "")
+            const std::string line2 = std::string(sortable && categories[genreCursor].isAll ? "[PgUp/PgDn]:ページ   " : "")
+                + (sortable ? "[F3/F4]:並べ替え   " : "")
                 + (songMode ? "[F1]:譜面作成   " : "") + "[F2]:設定   " + (songMode ? "[ESC]:戻る" : "[ESC]:メニュー");
 
             auto drawRight = [&](const std::string& text, int rightX, int centerY){
@@ -958,6 +1371,15 @@ GameScene selectSongScene(SDL_Window* window, SDL_Renderer* renderer, std::strin
             }
         }
 
+        if(lockAsk.open){
+            if(lockAsk.closing && SDL_GetTicks() - lockAsk.closeTick >= SORT_CLOSE_MS){
+                lockAsk.open = false;
+            }
+            else{
+                draw_LockAsk(renderer, font, label_font, lockAsk);
+            }
+        }
+
 
         SDL_RenderPresent(renderer);
 
@@ -977,11 +1399,13 @@ GameScene selectSongScene(SDL_Window* window, SDL_Renderer* renderer, std::strin
 
     destroyJackets(jackets);
     destroySongLayer();
+    destroySongWindow();
     destroyCubeWindow();
     destroySortLayers();
     clearTextCache();
     g_showcase.windowOpen = false;   // 次に選曲画面に来たときは閉じた状態から
     g_showcase.easter = 0;           // 十二面体のまま画面を離れても、次は立方体から
+    spherePanelsEnd();               // 球の中のウィンドウを片付ける（次の画面が自分のウィンドウを置く）
     g_showcase.combo = 0;
     TTF_CloseFont(font);
     TTF_CloseFont(sub_font);
@@ -1008,6 +1432,8 @@ std::vector<GenreInfo> scanScoreFolder(const std::string& baseDir){
             for(const auto& subEntry : fs::directory_iterator(entry.path())){
                 if(subEntry.is_regular_file() && subEntry.path().extension() == ".json"){
                     SongInfo song = parseScoreFile(subEntry.path());
+                    song.folder = shopU8Name(entry.path());
+                    song.shopId = shopSongId(song.folder, shopU8Name(subEntry.path()));
                     std::error_code ec;
                     const auto t = fs::last_write_time(subEntry.path(), ec);
                     if(!ec) song.fileTime = t;
@@ -1319,125 +1745,6 @@ void draw_ListsInPanels(SDL_Renderer* renderer, TTF_Font* font, TTF_Font* labelF
     SDL_RenderSetClipRect(renderer, nullptr);
 }
 
-// =====================================================================
-//  Cube の数のウィンドウ（真ん中の立方体をクリックすると開く／閉じる）
-//
-//  ・立方体の右斜め上に置き、立方体の中心とウィンドウの左下の角を、ウィンドウの枠と同じ色の直線で結ぶ
-//  ・中身は持っている Cube の総数（cubes.json）。開いた瞬間に読み直すので、プレイで増えた分も入る
-//  ・出るときは Cube から作り出す（QuarryReveal.h）：立方体から左下の角へ光の線が伸び（その線がそのまま結ぶ線になる）、
-//    枠が縦 → 横に広がって、上から中身ができる
-//  ・消えるときは、曲の一覧と同じグリッチ（drawGlitchLayer）。線も一緒にグリッチする
-// =====================================================================
-static const float  CUBE_WIN_DX    = 110.0f;   // 立方体の中心から、ウィンドウの左下の角までの横のずれ(px)
-static const float  CUBE_WIN_DY    = -120.0f;  //   縦のずれ(px)（マイナス = 上）
-static const int    CUBE_WIN_W     = 320;
-static const int    CUBE_WIN_H     = 130;
-static const float  CUBE_WIN_ICON_RATIO = 0.6f;   // 数の右の立方体の大きさ（数のフォントの高さの何倍か。0.6 ≒ 数字の高さ）
-static const SDL_Color CUBE_WIN_COLOR = HOLO_WINDOW_COLOR;   // 線の色（ウィンドウの枠と同じ Cube の色）
-static const double CUBE_WIN_IN_MS  = QuarryReveal::TOTAL_MS;
-static const double CUBE_WIN_OUT_MS = 160.0;
-
-static SDL_Texture* g_cubeLayer = nullptr;
-static double    g_cubeAppear = 0.0;
-static Uint32    g_cubeLastTick = 0;
-static long long g_cubeTotal = 0;
-
-void destroyCubeWindow(){
-    if(g_cubeLayer){ SDL_DestroyTexture(g_cubeLayer); g_cubeLayer = nullptr; }
-    g_cubeAppear = 0.0;
-    g_cubeLastTick = 0;
-}
-
-void draw_CubeWindow(SDL_Renderer* renderer, TTF_Font* font, TTF_Font* labelFont, float cubeX, float cubeY){
-    const Uint32 now = SDL_GetTicks();
-    const double dt = (g_cubeLastTick == 0) ? 0.0 : std::min<double>(now - g_cubeLastTick, 100.0);
-    g_cubeLastTick = now;
-    const double before = g_cubeAppear;
-    if(g_showcase.windowOpen) g_cubeAppear = std::min(1.0, g_cubeAppear + dt / CUBE_WIN_IN_MS);
-    else                      g_cubeAppear = std::max(0.0, g_cubeAppear - dt / CUBE_WIN_OUT_MS);
-    if(g_cubeAppear <= 0.0) return;
-    if(before <= 0.0) g_cubeTotal = loadCubeWallet();   // 開き始めた瞬間に読み直す
-
-    // 数の文字の大きさを先に測る（数の右に置く立方体の大きさと、ウィンドウの幅を決めるため）
-    const std::string numText = std::to_string(g_cubeTotal);
-    int numW = 0, numH = 0;
-    if(font) TTF_SizeUTF8(font, numText.c_str(), &numW, &numH);
-    //   立方体の大きさ：数字の高さ（だいたいフォントの高さの 0.6 倍）に合わせる。回っても数字と同じくらいに見える
-    const float iconSize = std::max(12.0f, numH * CUBE_WIN_ICON_RATIO);
-    const int   iconGap  = 18;                                       // 数と立方体のすき間
-    const int   contentW = 24 + numW + iconGap + static_cast<int>(iconSize * 1.5f) + 24;   // 回ると 1 辺の約 1.5 倍の幅になる
-
-    const int winW = std::max(CUBE_WIN_W, contentW);                  // 数が大きくなったらウィンドウも広げる
-    const int winX = static_cast<int>(cubeX + CUBE_WIN_DX);
-    const int winY = static_cast<int>(cubeY + CUBE_WIN_DY) - CUBE_WIN_H;   // 左下の角が (cubeX + DX, cubeY + DY)
-    const SDL_Rect win = {winX, winY, winW, CUBE_WIN_H};
-
-    auto drawWindow = [&](bool withLine){
-        // 線：立方体の中心 → ウィンドウの左下の角（作り出している途中は、光の線が代わりになる）
-        if(withLine) drawThickLine(renderer, cubeX, cubeY, static_cast<float>(win.x), static_cast<float>(win.y + win.h), 2.5f, CUBE_WIN_COLOR);
-        // ウィンドウ
-        drawHoloWindow(renderer, win, 1.0, true, PANEL_BORDER_W, 0xC0BEu);
-        // 文字：上に小さく「TOTAL CUBE」、その下に大きく数
-        auto text = [&](TTF_Font* f, const std::string& str, SDL_Color c, int x, int cy){
-            if(!f) return;
-            SDL_Surface* surf = TTF_RenderUTF8_Blended(f, str.c_str(), c);
-            if(!surf) return;
-            if(SDL_Texture* t = SDL_CreateTextureFromSurface(renderer, surf)){
-                SDL_Rect dst = {x, cy - surf->h / 2, surf->w, surf->h};
-                SDL_RenderCopy(renderer, t, nullptr, &dst);
-                SDL_DestroyTexture(t);
-            }
-            SDL_FreeSurface(surf);
-        };
-        text(labelFont, "TOTAL CUBE", SDL_Color{150, 220, 255, 255}, win.x + 24, win.y + 30);
-        const int numY = win.y + 84;
-        text(font, numText, SDL_Color{255, 255, 255, 255}, win.x + 24, numY);
-        // 数の右で回る立方体（真ん中の立方体と同じ回り方。クリックで速くなるのも同じ）
-        const float t = static_cast<float>(std::fmod(g_showcase.cubeT, 2000.0 * 3.14159265358979));
-        const float iconX = win.x + 24 + numW + iconGap + iconSize * 0.75f;
-        drawCube(renderer, iconX, static_cast<float>(numY), iconSize, 0.5f + t * 0.4f, t, 0.3f,
-                 SDL_Color{60, 70, 95, 255}, 1.0f, 1.0f, 1.0f, HOLO_FRONT_COLOR, 2.0f);
-    };
-
-    // 範囲：線の始まり（立方体の中心）からウィンドウの右上まで
-    const SDL_Rect area = {static_cast<int>(cubeX) - 4, win.y - 4,
-                           win.x + win.w + 4 - (static_cast<int>(cubeX) - 4), static_cast<int>(cubeY) + 4 - (win.y - 4)};
-
-    if(g_cubeAppear >= 1.0){
-        drawWindow(true);
-        return;
-    }
-    if(!g_cubeLayer){
-        g_cubeLayer = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA8888, SDL_TEXTUREACCESS_TARGET, SCREEN_W, SCREEN_H);
-    }
-    if(!g_cubeLayer){
-        drawWindow(true);
-        return;
-    }
-    const bool appearing = g_showcase.windowOpen;   // 出てくる途中は Cube から作り出す、消える途中はグリッチ
-    SDL_Texture* prevTarget = SDL_GetRenderTarget(renderer);
-    SDL_SetRenderTarget(renderer, g_cubeLayer);
-    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
-    SDL_SetRenderDrawColor(renderer, 0, 0, 0, 0);
-    SDL_RenderClear(renderer);
-    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
-    drawWindow(!appearing);
-    SDL_SetRenderTarget(renderer, prevTarget);
-
-    if(appearing){
-        // 光の線は消さずに残し、できあがった後の結ぶ線（同じ色・太さ）にそのままつなぐ
-        const SDL_Rect winArea = {win.x - 8, win.y - 8, win.w + 16, win.h + 16};
-        QuarryReveal::draw(renderer, g_cubeLayer, win, winArea, cubeX, cubeY, g_cubeAppear * QuarryReveal::TOTAL_MS,
-                           true, CUBE_WIN_COLOR, 2.5f);
-        return;
-    }
-
-    SDL_RenderSetClipRect(renderer, &area);
-    drawGlitchLayer(renderer, g_cubeLayer, area, g_cubeAppear);
-    SDL_RenderSetClipRect(renderer, nullptr);
-}
-
-
 struct FitText{
     SDL_Texture* tex = nullptr;
     int w = 0, h = 0;
@@ -1580,6 +1887,60 @@ static void drawFitText(SDL_Renderer* renderer, TTF_Font* font, const std::strin
     releaseFit(ft);
 }
 
+// =====================================================================
+//  長い曲名の自動スクロール
+//    文字を縮めても（元の 0.55 倍まで）枠に入らない曲名は、「…」で切らずに横へ流す。
+//    ・はじめの MARQUEE_HOLD_MS は止まって頭を見せ、MARQUEE_SPEED px/秒 で左へ流れる
+//    ・曲名のうしろに MARQUEE_GAP px あけて、もう一度頭が続く（つながって回る）。1 周したら、また頭で止まる
+//    ・選んだ曲は、選んだ瞬間を始まりにし直す（いつも頭から読める）。ほかの曲は画面に入った時刻を始まりにする
+//    ・はみ出た所は、文字の枠の幅で切って見せない（今の描画の範囲と重ねて切る）
+// =====================================================================
+static constexpr double MARQUEE_HOLD_MS = 1500.0;
+static constexpr double MARQUEE_SPEED   = 80.0;
+static constexpr int    MARQUEE_GAP     = 80;
+static std::unordered_map<std::string, Uint32> g_marqueeStart;   // 曲（譜面のパス）→ 流し始めた時刻
+static std::string g_marqueeCursorPath;                           // 今選んでいる曲（変わったら始まりをやり直す）
+
+// 文字を幅 maxW の中に描く。入るときはふつうに、入らないときは流して描く。描いた幅・高さを返す
+static SDL_Point drawMarqueeText(SDL_Renderer* renderer, TTF_Font* font, const std::string& text, SDL_Color color,
+                                 int x, int y, double scale, int maxW, const std::string& key){
+    const CachedText* c = cachedText(renderer, font, text, color);
+    if(!c || c->w <= 0) return SDL_Point{0, 0};
+    double sc = scale;
+    if(c->w * sc > maxW) sc = std::max(static_cast<double>(maxW) / c->w, scale * 0.55);
+    const int w = static_cast<int>(c->w * sc), h = static_cast<int>(c->h * sc);
+    SDL_SetTextureAlphaMod(c->tex, 255);
+    if(w <= maxW + 0.5){
+        SDL_Rect dst = {x, y, w, h};
+        SDL_RenderCopy(renderer, c->tex, nullptr, &dst);
+        return SDL_Point{w, h};
+    }
+
+    const Uint32 now = SDL_GetTicks();
+    auto it = g_marqueeStart.find(key);
+    if(it == g_marqueeStart.end()) it = g_marqueeStart.emplace(key, now).first;
+    const double cycle = MARQUEE_HOLD_MS + (w + MARQUEE_GAP) / MARQUEE_SPEED * 1000.0;
+    const double el = std::fmod(static_cast<double>(now - it->second), cycle);
+    const int off = (el < MARQUEE_HOLD_MS) ? 0 : static_cast<int>((el - MARQUEE_HOLD_MS) / 1000.0 * MARQUEE_SPEED);
+
+    SDL_Rect box = {x, y, maxW, h};
+    SDL_Rect prev{};
+    const bool hadClip = SDL_RenderIsClipEnabled(renderer) == SDL_TRUE;
+    if(hadClip){
+        SDL_RenderGetClipRect(renderer, &prev);
+        SDL_Rect both{};
+        if(!SDL_IntersectRect(&box, &prev, &both)) return SDL_Point{maxW, h};
+        box = both;
+    }
+    SDL_RenderSetClipRect(renderer, &box);
+    SDL_Rect d1 = {x - off, y, w, h};
+    SDL_RenderCopy(renderer, c->tex, nullptr, &d1);
+    SDL_Rect d2 = {x - off + w + MARQUEE_GAP, y, w, h};
+    SDL_RenderCopy(renderer, c->tex, nullptr, &d2);
+    SDL_RenderSetClipRect(renderer, hadClip ? &prev : nullptr);
+    return SDL_Point{maxW, h};
+}
+
 static int diffShownCursor(double& vis){
     const double t = static_cast<double>(SDL_GetTicks() - g_diffChangeTick);
     if(g_diffChangeTick != 0 && t < DIFF_OUT_MS){ vis = 1.0 - t / DIFF_OUT_MS; return g_diffPrevCursor; }
@@ -1588,7 +1949,19 @@ static int diffShownCursor(double& vis){
     return g_listDiffCursor;
 }
 
-static void drawDiffMark(SDL_Renderer* renderer, float cx, float cy, float size, SDL_Color c, double alphaMul, uint32_t salt){
+// 難易度の名前に「6LINE」が入っているか（大文字・小文字、間の空白・-・_ は気にしない。例：MASTER(6LINE)、6 line）
+//   入っていれば、難易度のマークを六角形にする（ShopScene.cpp の shopIsSixLine も同じ決め方）
+static bool isSixLineDifficulty(const std::string& name){
+    std::string up;
+    for(char ch : name){
+        if(ch == ' ' || ch == '-' || ch == '_') continue;
+        up += static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+    }
+    return up.find("6LINE") != std::string::npos;
+}
+
+static void drawDiffMark(SDL_Renderer* renderer, float cx, float cy, float size, SDL_Color c, double alphaMul, uint32_t salt, bool hex = false){
+    //   hex = true（6LINE）：色の形と白い枠を、四角ではなく六角形にする（同じくらいの大きさに見えるよう半径を合わせる）
     const Uint32 ticks = SDL_GetTicks();
     const float t = ticks / 1000.0f;
     const float ang = t * 1.1f + salt * 0.7f;
@@ -1598,47 +1971,47 @@ static void drawDiffMark(SDL_Renderer* renderer, float cx, float cy, float size,
     const bool gl = holo.glitch || holoHash01(slot * 31u + salt * 7u) < 0.07;
     const float gx = gl ? static_cast<float>(holoHash01(slot * 13u + salt) * 2.0 - 1.0) * size * 0.12f : 0.0f;
     const float a = static_cast<float>(std::clamp(alphaMul, 0.0, 1.0)) * 255.0f * flick;
+    const int n = hex ? 6 : 4;                                   // 角の数
+    const float cornerK = hex ? 1.12f : 1.41421356f;             // 中心から角までの長さ（四角の半分の大きさの何倍か）
+    const float base = hex ? 0.0f : 0.785398f;                   // 四角は 45° から（今までと同じ向き）
 
-    SDL_Vertex v[20];
-    int idx[42];
-    int nv = 0, ni = 0;
-    auto quad = [&](float x, float y, float half, float th, SDL_Color col){
-        const float cs = std::cos(th) * half, sn = std::sin(th) * half;
-        const int b0 = nv;
-        v[nv++] = {{x - cs + sn, y - sn - cs}, col, {0, 0}};
-        v[nv++] = {{x + cs + sn, y + sn - cs}, col, {0, 0}};
-        v[nv++] = {{x + cs - sn, y + sn + cs}, col, {0, 0}};
-        v[nv++] = {{x - cs - sn, y - sn + cs}, col, {0, 0}};
-        const int q[6] = {0, 1, 2, 0, 2, 3};
-        for(int k = 0; k < 6; k++) idx[ni++] = b0 + q[k];
+    std::vector<SDL_Vertex> v;
+    std::vector<int> idx;
+    // 塗った多角形（中心からの扇）
+    auto poly = [&](float x, float y, float half, float th, SDL_Color col){
+        const int b0 = static_cast<int>(v.size());
+        v.push_back({{x, y}, col, {0, 0}});
+        for(int k = 0; k < n; k++){
+            const float q = th + base + 6.2831853f * k / n;
+            v.push_back({{x + std::cos(q) * half * cornerK, y + std::sin(q) * half * cornerK}, col, {0, 0}});
+        }
+        for(int k = 0; k < n; k++){ idx.push_back(b0); idx.push_back(b0 + 1 + k); idx.push_back(b0 + 1 + (k + 1) % n); }
     };
     const float half = size * 0.5f;
     if(gl){
         const Uint8 ga = static_cast<Uint8>(a * 0.35f);
-        quad(cx + gx - 3.0f, cy, half, ang, SDL_Color{255, 40, 60, ga});
-        quad(cx + gx + 3.0f, cy, half, ang, SDL_Color{40, 200, 255, ga});
+        poly(cx + gx - 3.0f, cy, half, ang, SDL_Color{255, 40, 60, ga});
+        poly(cx + gx + 3.0f, cy, half, ang, SDL_Color{40, 200, 255, ga});
     }
-    quad(cx + gx, cy, half, ang, SDL_Color{c.r, c.g, c.b, static_cast<Uint8>(a * 0.62f)});
+    poly(cx + gx, cy, half, ang, SDL_Color{c.r, c.g, c.b, static_cast<Uint8>(a * 0.62f)});
 
-    const float rOut = size * 0.31f + 1.0f;
-    const float rIn  = size * 0.31f - 1.0f;
+    // 白い枠（逆向きに回る）
+    const float rOut = (size * 0.31f + 1.0f) * cornerK;
+    const float rIn  = (size * 0.31f - 1.0f) * cornerK;
     const float th = -ang * 1.4f;
-    const float cs = std::cos(th), sn = std::sin(th);
-    const float lx[4] = {-1.0f, 1.0f, 1.0f, -1.0f};
-    const float ly[4] = {-1.0f, -1.0f, 1.0f, 1.0f};
     const SDL_Color wc = {255, 255, 255, static_cast<Uint8>(a * 0.9f)};
-    const int b0 = nv;
-    for(int k = 0; k < 4; k++){
-        v[nv++] = {{cx + gx + (lx[k] * cs - ly[k] * sn) * rOut, cy + (lx[k] * sn + ly[k] * cs) * rOut}, wc, {0, 0}};
-        v[nv++] = {{cx + gx + (lx[k] * cs - ly[k] * sn) * rIn,  cy + (lx[k] * sn + ly[k] * cs) * rIn},  wc, {0, 0}};
+    const int b0 = static_cast<int>(v.size());
+    for(int k = 0; k < n; k++){
+        const float q = th + base + 6.2831853f * k / n;
+        v.push_back({{cx + gx + std::cos(q) * rOut, cy + std::sin(q) * rOut}, wc, {0, 0}});
+        v.push_back({{cx + gx + std::cos(q) * rIn,  cy + std::sin(q) * rIn},  wc, {0, 0}});
     }
-    for(int k = 0; k < 4; k++){
+    for(int k = 0; k < n; k++){
         const int o0 = b0 + k * 2, i0 = o0 + 1;
-        const int o1 = b0 + ((k + 1) % 4) * 2, i1 = o1 + 1;
-        idx[ni++] = o0; idx[ni++] = o1; idx[ni++] = i1;
-        idx[ni++] = o0; idx[ni++] = i1; idx[ni++] = i0;
+        const int o1 = b0 + ((k + 1) % n) * 2, i1 = o1 + 1;
+        idx.insert(idx.end(), {o0, o1, i1, o0, i1, i0});
     }
-    SDL_RenderGeometry(renderer, nullptr, v, nv, idx, ni);
+    SDL_RenderGeometry(renderer, nullptr, v.data(), static_cast<int>(v.size()), idx.data(), static_cast<int>(idx.size()));
 }
 
 static std::string songLengthLabel(const SongInfo& song){
@@ -1801,6 +2174,11 @@ void draw_SongList(SDL_Renderer* renderer, TTF_Font* font, std::vector<SongInfo>
         if(colorActive){
             textColor = isCursor ? SDL_Color{0, 255, 255, 255} : SDL_Color{255, 255, 255, 255};
         }
+        const bool locked = songLocked(songList[i]);
+        if(locked){
+            // まだ解放していない曲：文字を少し暗く（選んでいるときも暗めの水色）
+            textColor = SDL_Color{static_cast<Uint8>(textColor.r * 0.5), static_cast<Uint8>(textColor.g * 0.5), static_cast<Uint8>(textColor.b * 0.5), 255};
+        }
 
         std::string displayName = songList[i].title;
         if(i == songCursor && colorActive){
@@ -1814,22 +2192,33 @@ void draw_SongList(SDL_Renderer* renderer, TTF_Font* font, std::vector<SongInfo>
         const float markSize = (scaledH + FRAME_PAD_Y * 2) * 0.76f;
         const int markW = hasMark ? std::max(0, static_cast<int>(markSize * 1.42f) + 12 - FRAME_PAD_X) : 0;
         const int rightW = hasMark ? 90 : 0;
-        FitText ft = makeFitText(renderer, font, displayName, textColor, sc, SONG_FRAME_MIN_W - FRAME_PAD_X * 2 - rightW - markW);
-        if(!ft.tex) continue;
+        const int titleMaxW = SONG_FRAME_MIN_W - FRAME_PAD_X * 2 - rightW - markW;
+        // 大きさだけ先に求める（入らない曲名は、枠いっぱいの幅で流す）
+        const CachedText* ct = cachedText(renderer, font, displayName, textColor);
+        if(!ct) continue;
+        double tsc = sc;
+        if(ct->w * tsc > titleMaxW) tsc = std::max(static_cast<double>(titleMaxW) / ct->w, sc * 0.55);
+        const int titleW = std::min(titleMaxW, static_cast<int>(ct->w * tsc));
+        const int titleH = static_cast<int>(ct->h * tsc);
+
+        // 選んだ曲が変わったら、その曲のスクロールを頭からやり直す
+        if(isCursor && currentMode != SelectMode::SelectGenre && songList[i].scorePath != g_marqueeCursorPath){
+            g_marqueeCursorPath = songList[i].scorePath;
+            g_marqueeStart[songList[i].scorePath] = SDL_GetTicks();
+        }
 
         SDL_Rect destRect;
-        destRect.w = ft.w;
-        destRect.h = ft.h;
+        destRect.w = titleW;
+        destRect.h = titleH;
         const int left = static_cast<int>(songList[i].currentX);
         destRect.x = left + markW;
         const int baseY = static_cast<int>(songList[i].currentY);
         const int rowTop = baseY - (scaledH - baseH) / 2 - scaledH / 2;
-        destRect.y = rowTop + (scaledH - ft.h) / 2;
+        destRect.y = rowTop + (scaledH - titleH) / 2;
 
         SDL_Rect frameRect = makeFrameRect(SDL_Rect{left, rowTop, destRect.w + markW, scaledH}, SONG_FRAME_MIN_W);
 
         if(priorityRect != nullptr && SDL_HasIntersection(&frameRect, priorityRect)){
-            releaseFit(ft);
             continue;
         }
 
@@ -1844,9 +2233,12 @@ void draw_SongList(SDL_Renderer* renderer, TTF_Font* font, std::vector<SongInfo>
         else{
             fill = FRAME_FILL_NORMAL;    border = FRAME_BORDER_NORMAL;
         }
+        if(locked){
+            fill   = SDL_Color{static_cast<Uint8>(fill.r * 0.6), static_cast<Uint8>(fill.g * 0.6), static_cast<Uint8>(fill.b * 0.6), fill.a};
+            border = SDL_Color{static_cast<Uint8>(border.r * 0.55), static_cast<Uint8>(border.g * 0.55), static_cast<Uint8>(border.b * 0.55), border.a};
+        }
         drawItemFrame(renderer, frameRect, fill, border, highlight ? 3 : 1);
-        SDL_RenderCopy(renderer, ft.tex, NULL, &destRect);
-        releaseFit(ft);
+        drawMarqueeText(renderer, font, displayName, textColor, destRect.x, destRect.y, sc, titleMaxW, songList[i].scorePath);
 
         const bool visible = frameRect.y + frameRect.h > SONG_PANEL_LIST.y && frameRect.y < SONG_PANEL_LIST.y + SONG_PANEL_LIST.h;
         if(visible && hasMark){
@@ -1861,7 +2253,8 @@ void draw_SongList(SDL_Renderer* renderer, TTF_Font* font, std::vector<SongInfo>
                 SDL_Color dc = difficultyColor(d.name);
                 if(!colorActive) dc = SDL_Color{static_cast<Uint8>(dc.r / 2 + 40), static_cast<Uint8>(dc.g / 2 + 40), static_cast<Uint8>(dc.b / 2 + 40), 255};
                 const float markX = frameRect.x + markSize * 0.71f + 5.0f;
-                drawDiffMark(renderer, markX, static_cast<float>(midY), markSize, dc, colorActive ? 1.0 : 0.5, static_cast<uint32_t>(i));
+                drawDiffMark(renderer, markX, static_cast<float>(midY), markSize, dc, (colorActive && !locked) ? 1.0 : 0.45, static_cast<uint32_t>(i),
+                             isSixLineDifficulty(d.name));
                 const SDL_Color lc = colorActive ? HOLO_FRONT_COLOR : SDL_Color{150, 175, 180, 255};
                 drawFitText(renderer, font, d.level, lc, static_cast<int>(markX), midY,
                             0.6 * sc, static_cast<int>(markSize * 0.95f), 1, 255, vis, static_cast<uint32_t>(i) + 50u);
@@ -2413,14 +2806,15 @@ void draw_DifficultyBadge(SDL_Renderer* renderer, TTF_Font* font, TTF_Font* labe
     const float step = std::min(108.0f, 400.0f / std::max(1, n));
     const float baseSize = std::min(64.0f, step * 0.7f);
     int mx = 0, my = 0;
-    SDL_GetMouseState(&mx, &my);
+    sphereMouseState(&mx, &my);   // 球の上に貼った位置から、ふだんの配置の位置に直す
     for(int i = 0; i < n; i++){
         const float x = left + 40.0f + step * (i + 0.5f);
         const bool sel = (i == index);
         const SDL_Rect hit = {static_cast<int>(x - step * 0.5f), BADGE_Y, static_cast<int>(step), BADGE_H};
         const bool hov = pointIn(hit, mx, my);
         const float size = baseSize * (sel ? 1.25f : (hov ? 1.08f : 1.0f));
-        drawDiffMark(renderer, x, static_cast<float>(cy), size, difficultyColor(diffs[i].name), animation * (sel ? 1.0 : 0.55), static_cast<uint32_t>(i) + 300u);
+        drawDiffMark(renderer, x, static_cast<float>(cy), size, difficultyColor(diffs[i].name), animation * (sel ? 1.0 : 0.55), static_cast<uint32_t>(i) + 300u,
+                     isSixLineDifficulty(diffs[i].name));
         drawFitText(renderer, font, diffs[i].level, HOLO_FRONT_COLOR, static_cast<int>(x), cy, sel ? 0.66 : 0.52,
                     static_cast<int>(size * 1.2f), 1, static_cast<Uint8>(alpha * (sel ? 1.0 : 0.7)));
         if(animation > 0.9) g_hitDiffMarks.push_back(hit);
@@ -2647,8 +3041,28 @@ void sortAllSongs(GenreInfo& all, SortKey key, bool descending, int difficultyCu
         return parseLevel(s.difficulties[idx].level);
     };
 
+    // ハイスコア（スコア順のときだけ。records.json を 1 回だけ読む）。遊んでいない曲は −1
+    std::unordered_map<std::string, int> scoreOf;
+    if(key == SortKey::Score){
+        const nlohmann::json rj = loadRecordsJson();
+        for(const auto& s : all.songList){
+            const int fi = s.difficulties.empty() ? 0 : s.difficulties[diffIndexNear(s.difficulties, difficultyCursor)].fileIndex;
+            const SongRecord rec = recordFromJson(rj, s.scorePath, fi);
+            scoreOf[s.scorePath] = rec.plays > 0 ? rec.score : -1;
+        }
+    }
+
     std::stable_sort(all.songList.begin(), all.songList.end(),
         [&](const SongInfo& a, const SongInfo& b){
+            if(key == SortKey::Default){
+                return descending ? (a.baseOrder > b.baseOrder) : (a.baseOrder < b.baseOrder);
+            }
+            if(key == SortKey::Score){
+                const int sa = scoreOf[a.scorePath], sb = scoreOf[b.scorePath];
+                if((sa < 0) != (sb < 0)) return sb < 0;                 // 遊んでいない曲は常に最後
+                if(sa != sb) return descending ? (sa > sb) : (sa < sb);
+                return titleLess(a.title, b.title);
+            }
             if(key == SortKey::Level){
                 double la = levelOf(a);
                 double lb = levelOf(b);
@@ -2766,6 +3180,66 @@ static SDL_Texture* ensureFullLayer(SDL_Renderer* renderer, SDL_Texture*& layer)
 void destroySortLayers(){
     if(g_sortWinLayer){ SDL_DestroyTexture(g_sortWinLayer); g_sortWinLayer = nullptr; }
     if(g_sortLayer){ SDL_DestroyTexture(g_sortLayer); g_sortLayer = nullptr; }
+    if(g_lockLayer){ SDL_DestroyTexture(g_lockLayer); g_lockLayer = nullptr; }
+}
+
+// 「楽曲を解放する必要があります。」のウィンドウ
+//   出るとき：ほかのウィンドウと同じく Cube から作り出す（QuarryReveal.h）／消えるとき：グリッチで消える
+void draw_LockAsk(SDL_Renderer* renderer, TTF_Font* font, TTF_Font* labelFont, const LockAsk& ask){
+    const SDL_Rect full = {0, 0, SCREEN_W, SCREEN_H};
+    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+    const Uint32 now = SDL_GetTicks();
+    const double fadeA = ask.closing ? 1.0 - std::min(1.0, (now - ask.closeTick) / SORT_CLOSE_MS) : 1.0;
+    SDL_SetRenderDrawColor(renderer, 0, 0, 0, static_cast<Uint8>(130 * fadeA));
+    SDL_RenderFillRect(renderer, &full);
+
+    const int bw = 300, bh = 74, gap = 50;
+    const int bx0 = LOCK_WIN.x + (LOCK_WIN.w - (bw * 2 + gap)) / 2, by = LOCK_WIN.y + LOCK_WIN.h - 112;
+    auto drawContent = [&](){
+        PanelWindow p;
+        p.title = "LOCKED";
+        p.x = LOCK_WIN.x; p.y = LOCK_WIN.y; p.w = LOCK_WIN.w; p.h = LOCK_WIN.h;
+        p.titleAlpha = 1.0;
+        p.initialized = true;
+        drawPanelBack(renderer, labelFont, p, true);
+        const int cx = LOCK_WIN.x + LOCK_WIN.w / 2;
+        drawTextAt(renderer, font, "楽曲を解放する必要があります。", cx, LOCK_WIN.y + 70, SDL_Color{240, 240, 250, 255}, 1);
+        drawFitText(renderer, labelFont, "SHOP で「" + ask.title + "」を購入すると遊べます（「" + ask.folder + "」のジャンルをまとめて購入することもできます）",
+                    SDL_Color{150, 155, 180, 255}, cx, LOCK_WIN.y + 130, 1.0, LOCK_WIN.w - 80, 1);
+        const char* names[2] = {"SHOP へ行く", "行かない"};
+        for(int b = 0; b < 2; b++){
+            const SDL_Rect r = {bx0 + b * (bw + gap), by, bw, bh};
+            g_hitLockBtn[b] = r;
+            const bool sel = (b == ask.cursor);
+            drawHoloWindow(renderer, r, 1.0, sel, sel ? 4 : 2, 0x10C0u + static_cast<uint32_t>(b));
+            drawTextAt(renderer, font, names[b], r.x + bw / 2, r.y + bh / 2, sel ? SDL_Color{0, 255, 255, 255} : SDL_Color{235, 235, 245, 255}, 1);
+        }
+        drawTextAt(renderer, labelFont, "[←→]:選ぶ   [ENTER]:決定   [ESC]:閉じる", cx, LOCK_WIN.y + LOCK_WIN.h - 18, SDL_Color{150, 150, 170, 255}, 1);
+    };
+
+    const double openMs = static_cast<double>(now - ask.openTick);
+    if(!ask.closing && QuarryReveal::done(openMs)){
+        drawContent();
+        return;
+    }
+    if(!ensureFullLayer(renderer, g_lockLayer)){
+        if(!ask.closing) drawContent();
+        return;
+    }
+    SDL_Texture* prev = quarryBeginLayer(renderer, g_lockLayer);
+    drawContent();
+    SDL_SetRenderTarget(renderer, prev);
+    const SDL_Rect area = {LOCK_WIN.x - 8, LOCK_WIN.y - 50, LOCK_WIN.w + 16, LOCK_WIN.h + 58};
+    if(ask.closing){
+        SDL_RenderSetClipRect(renderer, &area);
+        drawGlitchLayer(renderer, g_lockLayer, area, fadeA);
+        SDL_RenderSetClipRect(renderer, nullptr);
+    }
+    else{
+        float cubeX, cubeY;
+        showcaseCubeCenter(cubeX, cubeY);
+        QuarryReveal::draw(renderer, g_lockLayer, LOCK_WIN, area, cubeX, cubeY, openMs);
+    }
 }
 
 void draw_SortWindow(SDL_Renderer* renderer, TTF_Font* font, TTF_Font* labelFont, bool songMode, bool overlayOpen){
@@ -2778,7 +3252,7 @@ void draw_SortWindow(SDL_Renderer* renderer, TTF_Font* font, TTF_Font* labelFont
     p.initialized = true;
 
     int mx = 0, my = 0;
-    SDL_GetMouseState(&mx, &my);
+    sphereMouseState(&mx, &my);   // 球の上に貼った位置から、ふだんの配置の位置に直す
     const bool hov = !overlayOpen && pointIn(SORT_WIN, mx, my);
 
     std::string line1, line2;
@@ -2895,4 +3369,743 @@ void draw_SortOverlay(SDL_Renderer* renderer, TTF_Font* font, TTF_Font* labelFon
         showcaseCubeCenter(cubeX, cubeY);
         QuarryReveal::draw(renderer, g_sortLayer, full, full, cubeX, cubeY, openMs);
     }
+}
+// =====================================================================
+//  星座の選曲（Constellation.h）
+//
+//  ■ 出てくるとき（どの星座も同じ）：Cube が小さくはじけ（drawBigBang の mini）、星が Cube から自分の場所へ
+//      霧が散るように飛んでいく（始め速く、着く前にゆっくり。飛んでいる間は色ずれのグリッチ）。着いた星から線がつながる
+//  ■ 消えるとき（どの星座も同じ）：星がかけらに分解して、Cube の中へ吸い込まれる（drawStarBreak）。Cube は吸い込んで光る
+//
+//  ■ ジャンルの星を押す → 曲の星座へ（ビッグバン）
+//      ① 押した星が真ん中へ寄り、ほかのジャンルは分解して Cube へ吸い込まれる（STAR_MOVE_MS）
+//      ② 寄った星がぎゅっと縮んで、光を強めながら震え、グリッチが強くなる（STAR_BANG_MS まで）
+//      ③ はじける：白い光・衝撃の輪・光の粒・データモッシュ・走査線の乱れ（drawBigBang）
+//      ④ 曲の星が Cube から霧散する（上の「出てくるとき」。曲は STAR_SONG_LAYOUT で広く散らばる）
+//      ALL は、フォルダごとにまとまった星座にする（starLayoutGrouped。まとまりの上にフォルダの名前）
+//  ■ 曲の星座で真ん中の Cube を押す（か ESC）→ 曲の星が一斉に分解して Cube に吸い込まれてから、ジャンルの星座が出てくる
+//  ■ メニューへ戻るとき：ジャンルの星が分解して Cube に吸い込まれる
+//  ■ 曲の星を押す → 曲のウィンドウ（draw_SongWindow）
+//  ■ 星座は、背景の球・Cube と同じ向きで回る（ドラッグで見回せる）
+// =====================================================================
+static constexpr double STAR_MOVE_MS      = 350.0;   // ① 押したジャンルの星が真ん中へ寄る
+static constexpr double STAR_BANG_MS      = 560.0;   // ③ はじける時刻（曲の星座に入ってから）。① の後、ここまで ② 縮む
+static constexpr double STAR_SCATTER_MS   = 750.0;   // 星が Cube から自分の場所へ着くまで
+static constexpr double STAR_SCATTER_RING = 70.0;    // 外の輪ほど、これだけ遅れて飛び出す
+static constexpr double STAR_SCATTER_RAND = 160.0;   // 星ごとのばらつき（0〜この時間だけ遅れる）
+static constexpr double STAR_LINK_MS      = 220.0;   // 着いてから、星座の線がつながるまで
+static constexpr double STAR_BREAK_MS     = 650.0;   // 分解して Cube に吸い込まれるまで
+static constexpr double STAR_BREAK_RAND   = 90.0;    // 星ごとのばらつき
+static constexpr double STAR_GENRE_DELAY  = 150.0;   // ジャンルの星座になってから、出始めるまで（曲の星を吸い込むときは、その後）
+static constexpr double STAR_FADE_BREAK   = 0.4;     // 分解するとき、元の星が消えきるまでの割合
+
+// 出てくるときの進み具合（0〜1）。delay：その星が飛び出す時刻
+static double starScatterT(double el, double start, int ring, unsigned seed){
+    const double delay = start + 30.0 + ring * STAR_SCATTER_RING + starHash01(seed * 13u + 5u) * STAR_SCATTER_RAND;
+    return std::clamp((el - delay) / STAR_SCATTER_MS, 0.0, 1.0);
+}
+static double starLinkT(double el, double start, int ring, unsigned seed){
+    const double delay = start + 30.0 + ring * STAR_SCATTER_RING + starHash01(seed * 13u + 5u) * STAR_SCATTER_RAND;
+    return std::clamp((el - delay - STAR_SCATTER_MS) / STAR_LINK_MS, 0.0, 1.0);
+}
+
+// ジャンルの絵：scores/<フォルダ>/jacket.png（.jpg）→ 無ければ、そのジャンルで一番早い曲のジャケット
+static SDL_Texture* getGenreJacket(JacketManager& jm, SDL_Renderer* renderer, const GenreInfo& g){
+    const std::string key = "genre:" + g.genreName;
+    auto it = jm.cache.find(key);
+    if(it == jm.cache.end()){
+        SDL_Texture* t = nullptr;
+        if(!g.songList.empty() && !g.songList[0].folder.empty()){
+            for(const char* ext : {".png", ".jpg"}){
+                const std::string path = "scores/" + g.songList[0].folder + "/jacket" + ext;
+                t = IMG_LoadTexture(renderer, path.c_str());
+                if(t) break;
+            }
+        }
+        it = jm.cache.emplace(key, t).first;
+    }
+    if(it->second) return it->second;
+    if(g.isTutorial || g.songList.empty()) return jm.fallback;
+    const int idx = earliestSongIndex(g);
+    return getJacket(jm, renderer, g.songList[idx >= 0 ? idx : 0]);
+}
+
+// ===== 記録（ハイスコア）を、画面にいる間だけ覚えておく（毎フレーム records.json を読まないように）=====
+static std::unordered_map<std::string, SongRecord> g_recordCache;
+static SongRecord cachedRecord(const std::string& scorePath, int fileIndex){
+    const std::string key = recordKey(scorePath, fileIndex);
+    auto it = g_recordCache.find(key);
+    if(it != g_recordCache.end()) return it->second;
+    static nlohmann::json j;
+    static bool loaded = false;
+    if(g_recordCache.empty() || !loaded){ j = loadRecordsJson(); loaded = true; }
+    const SongRecord r = recordFromJson(j, scorePath, fileIndex);
+    g_recordCache.emplace(key, r);
+    return r;
+}
+
+// ===== ALL のまとまり =====
+//   並べ替えの方式ごとに、曲をまとまりに分ける（曲はもう並べ替えてあるので、同じまとまりの曲は続けて並んでいる）
+//     デフォルト：フォルダ　レベル：表示中の難易度のレベル（整数）　曲名：頭の文字（A〜Z・かなの行・記号）
+//     スコア：ランク（SSS・SS・S…）。遊んでいない曲は「---」
+//   1 ページにまとまり ALL_GROUPS_PER_PAGE 個。ALL_GROUP_COLLAPSE 曲以上のまとまりは、真ん中にまとまりの Cube を置いて、
+//   そこからランダムなピックアップ曲 ALL_PICKUPS 曲が枝分かれする（Cube を押すと、まとまりの全部の曲が開く）
+static constexpr int ALL_GROUPS_PER_PAGE = 3;
+static constexpr int ALL_GROUP_COLLAPSE  = 3;    // この曲数以上のまとまりは、まとまりの Cube ＋ ピックアップ 3 曲
+static constexpr int ALL_PICKUPS = 3;
+struct AllGroup{ std::string name; std::vector<int> songs; };
+
+static std::string titleGroupName(const std::string& title){
+    const std::vector<char32_t> cs = decodeUtf8(title);
+    if(!cs.empty()){
+        const CollateChar k = collateKey(cs[0]);
+        if(k.group == 0 || (k.group == 1 && k.key != 0x30FC)) return encodeUtf8(k.key);
+    }
+    return KANA_SYMBOL_GROUP;
+}
+
+// ALL の 1 ページの並び：まとまり（最大 3 つ）を 左・上・右 に大きく離して置く
+//   hub[g] = true（3 曲以上）：真ん中にまとまりの Cube、そこからピックアップ曲 3 つが枝分かれ
+//     （Cube から離れる向きに 1 つ（少し短く）、そこから ±100° に 1 つずつ。画面の端からはみ出しにくい）
+//   hub[g] = false（1〜2 曲）：真ん中に 1 曲、もう 1 曲は横に
+//   最後に、まとまりごとの奥行き＋星ごとの奥行きをつける（starPushDepth：最初の向きでは平らに見える）
+static std::vector<StarSlot> allPageLayout(const std::vector<int>& group, int groupCount, const std::vector<bool>& hub,
+                                           unsigned seed, std::vector<StarGroup>* outGroups){
+    const float PI = 3.14159265f;
+    static const float POS1[1][2] = {{700.0f, 30.0f}};
+    static const float POS2[2][2] = {{-700.0f, 40.0f}, {700.0f, 40.0f}};
+    static const float POS3[3][2] = {{-700.0f, 110.0f}, {0.0f, -330.0f}, {700.0f, 110.0f}};
+    const float (*pos)[2] = groupCount <= 1 ? POS1 : groupCount == 2 ? POS2 : POS3;
+    const int gc = std::clamp(groupCount, 0, 3);
+    std::vector<StarSlot> out(group.size());
+    std::vector<std::vector<int>> members(gc);
+    for(size_t i = 0; i < group.size(); i++) members[std::clamp(group[i], 0, std::max(0, gc - 1))].push_back(static_cast<int>(i));
+    if(outGroups) outGroups->assign(gc, StarGroup{0, 0, 0, 0});
+    for(int g = 0; g < gc; g++){
+        const float gx = pos[g][0], gy = pos[g][1];
+        const auto& mem = members[g];
+        const bool isHub = g < static_cast<int>(hub.size()) && hub[g];
+        const int ringN = static_cast<int>(mem.size()) - 1;
+        const float rr = isHub ? 250.0f : 190.0f;
+        const float outward = std::atan2(gy, gx);   // Cube から離れる向き
+        float topY = 0.0f;   // まとまりの一番上の星（中心から。名前はその上に出す）
+        const float groupDz = (starHash01(seed * 31u + static_cast<unsigned>(g) * 7u + 3u) - 0.5f) * 2.0f * STAR_DEPTH * 0.7f;
+        for(size_t k = 0; k < mem.size(); k++){
+            StarSlot& sl = out[mem[k]];
+            if(k == 0){ sl.lx = gx; sl.ly = gy; sl.ring = 0; sl.parent = -1; }
+            else{
+                float ang, len = 1.0f;
+                if(isHub){ ang = outward + (static_cast<int>(k) - 2) * (100.0f * PI / 180.0f); if(k == 2) len = 0.75f; }
+                else      ang = -PI * 0.5f + (ringN > 0 ? PI / static_cast<float>(ringN) : 0.0f)
+                                + 2.0f * PI * static_cast<float>(k - 1) / static_cast<float>(std::max(1, ringN));
+                sl.lx = gx + std::cos(ang) * rr * len * 1.25f;
+                sl.ly = gy + std::sin(ang) * rr * len;
+                topY = std::min(topY, std::sin(ang) * rr * len);
+                sl.ring = 1;
+                sl.parent = mem[0];
+            }
+            const float own = k == 0 ? 0.0f : (starHash01(seed * 13u + static_cast<unsigned>(mem[k]) * 29u + 11u) - 0.5f) * 2.0f * STAR_DEPTH * 0.45f;
+            starPushDepth(sl, groupDz + own);
+        }
+        if(outGroups){
+            StarSlot head;   // 名前の位置も、まとまりと同じ奥行きへ
+            head.lx = gx;
+            head.ly = gy + topY - 95.0f;
+            starPushDepth(head, groupDz);
+            (*outGroups)[g] = StarGroup{head.lx, head.ly, head.lz, 0.0f};
+        }
+    }
+    return out;
+}
+
+// 星座全体に奥行きをつける（星ごとにばらばら。salt：並びごとに違う値に）
+static void addStarDepth(std::vector<StarSlot>& slots, unsigned salt, float amount = 1.0f){
+    for(size_t i = 0; i < slots.size(); i++){
+        const float dz = (starHash01(salt * 97u + static_cast<unsigned>(i) * 31u + 5u) - 0.5f) * 2.0f * STAR_DEPTH * amount;
+        starPushDepth(slots[i], dz);
+    }
+}
+// ジャンルの星座の並び（奥行きつき。入るときの動きと同じ位置になるように、ここ 1 か所で作る）
+static std::vector<StarSlot> genreStarLayout(int count){
+    auto v = starLayout(count);
+    addStarDepth(v, 17u, 0.6f);
+    return v;
+}
+static constexpr StarLayoutParams STAR_ALL_EXPAND_LAYOUT = {400.0f, 270.0f, 1.8f, 235.0f};   // ALL で開いたまとまり：さらに広く
+
+static std::vector<AllGroup> buildAllGroups(const GenreInfo& g, SortKey key, int diffCursor){
+    std::vector<AllGroup> out;
+    for(int i = 0; i < static_cast<int>(g.songList.size()); i++){
+        const SongInfo& s = g.songList[i];
+        std::string name;
+        const int di = s.difficulties.empty() ? -1 : diffIndexNear(s.difficulties, diffCursor);
+        switch(key){
+            case SortKey::Default: name = s.folder.empty() ? std::string("(フォルダなし)") : s.folder; break;
+            case SortKey::Title:   name = titleGroupName(s.title); break;
+            case SortKey::Level:{
+                const double lv = parseLevel(di >= 0 ? s.difficulties[di].level : s.level);
+                name = lv < 0 ? std::string("Lv.?") : "Lv." + std::to_string(static_cast<int>(lv));
+                break;
+            }
+            case SortKey::Score:{
+                const SongRecord rec = cachedRecord(s.scorePath, di >= 0 ? s.difficulties[di].fileIndex : 0);
+                name = rec.plays > 0 ? std::string(recordRank(rec.score)) : std::string("---");
+                break;
+            }
+        }
+        if(out.empty() || out.back().name != name) out.push_back({name, {}});
+        out.back().songs.push_back(i);
+    }
+    return out;
+}
+
+// =====================================================================
+//  星座の選曲：星を描く
+//    ・ジャンルの星座 / 曲の星座（ALL はまとまり 3 つずつのページ）/ 並べ替えの選択肢
+//    ・入れ替わるとき（st.transTick）：前の星（st.snap）が分解して Cube へ吸い込まれてから、Cube が小さくはじけて新しい星が霧散する
+// =====================================================================
+void draw_Constellation(SDL_Renderer* renderer, TTF_Font* labelFont, JacketManager& jm, std::vector<GenreInfo>& categories,
+                        int genreCursor, int songCursor, bool songMode, double songEl, double genreEl,
+                        float fromX, float fromY, int hover, double leaveQ, StarState& st,
+                        SortKey sortKey, bool sortDesc, int diffCursor){
+    st.hits.clear();
+    st.visibleSongs.clear();
+    double M[9];
+    starMatrix(M);
+    float cubeX, cubeY;
+    showcaseCubeCenter(cubeX, cubeY);
+    const float tSec = static_cast<float>(SDL_GetTicks()) / 1000.0f;
+    const double BREAK_TOTAL = STAR_BREAK_MS + STAR_BREAK_RAND;
+
+    struct Item{
+        StarKind kind; int index; StarScreen p; float size, alpha, hl, glitch; double link; float px, py;
+        bool clickable; double breakQ; std::string label, sub; SDL_Texture* img;
+        float z0 = 0.0f;   // 最初の向きでの奥行き（そこより奥へ回ったぶんだけ暗くする）
+    };
+    std::vector<Item> items;
+
+    // ----- 入れ替わり：前の星が分解して吸い込まれる -----
+    const double transEl = st.transTick ? static_cast<double>(SDL_GetTicks() - st.transTick) : -1.0;
+    const bool breaking = transEl >= 0.0 && transEl < BREAK_TOTAL;
+    if(breaking){
+        for(size_t i = 0; i < st.snap.size(); i++){
+            const auto& sn = st.snap[i];
+            const double q = std::clamp((transEl - starHash01(static_cast<unsigned>(i) * 7u + 1u) * STAR_BREAK_RAND) / STAR_BREAK_MS, 0.0, 1.0);
+            if(q >= 1.0) continue;
+            if(q < STAR_FADE_BREAK){
+                drawStarCube(renderer, sn.x, sn.y, sn.size, tSec + i * 0.7f, sn.img, sn.alpha * static_cast<float>(1.0 - q / STAR_FADE_BREAK),
+                             sn.orbit, 0.0f, static_cast<float>(q * 2.5));
+            }
+            drawStarBreak(renderer, sn.x, sn.y, sn.size, q, sn.alpha, static_cast<unsigned>(i) + 11u, cubeX, cubeY);
+        }
+        drawCubeAbsorb(renderer, cubeX, cubeY, transEl / BREAK_TOTAL);
+    }
+    // 新しい星の出てくる時刻
+    double el = 0.0, start = 0.0;
+    bool miniBang = true;
+    if(transEl >= 0.0){ el = transEl; start = BREAK_TOTAL + 120.0; }
+    else if(songMode){ el = songEl; start = STAR_BANG_MS; miniBang = false; }
+    else{ el = genreEl; start = STAR_GENRE_DELAY; }
+
+    // 星を 1 つ足す（Cube から自分の場所へ霧散する）
+    auto addStar = [&](StarKind kind, int index, const StarSlot& sl, unsigned seed, const StarScreen* parentP, float sizeMul, float hl,
+                       std::string label, std::string sub, SDL_Texture* img){
+        const StarScreen target = starProject(M, sl.lx, sl.ly, sl.lz);
+        const double t = starScatterT(el, start, sl.ring, seed);
+        if(t <= 0.0) return;
+        const double e = 1.0 - std::pow(1.0 - t, 3.0);
+        StarScreen p = target;
+        p.x = static_cast<float>(cubeX + (target.x - cubeX) * e);
+        p.y = static_cast<float>(cubeY + (target.y - cubeY) * e);
+        if(t < 1.0){
+            const double e0 = 1.0 - std::pow(1.0 - std::max(0.0, t - 0.12), 3.0);
+            drawStarLine(renderer, static_cast<float>(cubeX + (target.x - cubeX) * e0), static_cast<float>(cubeY + (target.y - cubeY) * e0),
+                         p.x, p.y, static_cast<float>(1.0 - t), 1.0f);
+        }
+        const float px = parentP ? parentP->x : cubeX, py = parentP ? parentP->y : cubeY;
+        const float size = STAR_SIZE * sizeMul * p.s * sl.sizeComp * static_cast<float>(0.3 + 0.7 * e);
+        items.push_back({kind, index, p, size, static_cast<float>(std::min(1.0, t * 4.0)), hl, static_cast<float>(1.0 - t),
+                         starLinkT(el, start, sl.ring, seed), px, py, t >= 1.0 && leaveQ <= 0.0, leaveQ, std::move(label), std::move(sub), img, sl.lz});
+    };
+    auto hlOf = [&](int i, int cursor){ return (i == cursor) ? 1.0f : (i == hover ? 0.5f : 0.0f); };
+    if(!breaking && transEl >= 0.0) drawBigBang(renderer, cubeX, cubeY, el - start, true);
+    if(transEl < 0.0 && !songMode) drawBigBang(renderer, cubeX, cubeY, el - start, true);
+    if(leaveQ > 0.0) drawCubeAbsorb(renderer, cubeX, cubeY, leaveQ);
+
+    std::vector<std::pair<StarScreen, std::string>> headers;   // まとまりの名前（まとまりの上に出す）
+
+    if(st.sortOpen){
+        // ===== 並べ替えの選択肢：上の段 = 方式、下の段 = 昇順／降順（ジャンルの星座では方式だけ）=====
+        static const char* SONG_METHODS[4] = {"デフォルト", "レベル", "曲名", "スコア"};
+        static const SortKey SONG_KEYS[4] = {SortKey::Default, SortKey::Level, SortKey::Title, SortKey::Score};
+        const int nm = songMode ? 4 : 3;
+        for(int i = 0; i < nm; i++){
+            StarSlot sl;
+            sl.lx = (i - (nm - 1) * 0.5f) * 270.0f;
+            sl.ly = -230.0f;
+            const bool sel = songMode ? (sortKey == SONG_KEYS[i]) : (static_cast<int>(g_genreSort) == i);
+            addStar(StarKind::SortMethod, i, sl, 900u + i, nullptr, 1.1f, sel ? 1.0f : (hover == -100 - i ? 0.5f : 0.0f),
+                    songMode ? SONG_METHODS[i] : genreSortName(static_cast<GenreSort>(i)), "", nullptr);
+        }
+        if(songMode){
+            for(int i = 0; i < 2; i++){
+                StarSlot sl;
+                sl.lx = (i == 0 ? -1.0f : 1.0f) * 170.0f;
+                sl.ly = 230.0f;
+                const bool sel = (sortDesc == (i == 1));
+                addStar(StarKind::SortOrder, i, sl, 950u + i, nullptr, 1.0f, sel ? 1.0f : (hover == -200 - i ? 0.5f : 0.0f),
+                        i == 0 ? "昇順" : "降順", "", nullptr);
+            }
+        }
+    }
+    else if(!songMode){
+        // ===== ジャンルの星 =====
+        const auto genreSlots = genreStarLayout(static_cast<int>(categories.size()));
+        for(size_t i = 0; i < genreSlots.size(); i++){
+            const StarSlot& sl = genreSlots[i];
+            StarScreen pp;
+            if(sl.parent >= 0) pp = starProject(M, genreSlots[sl.parent].lx, genreSlots[sl.parent].ly, genreSlots[sl.parent].lz);
+            const GenreInfo& g = categories[i];
+            addStar(StarKind::Genre, static_cast<int>(i), sl, static_cast<unsigned>(i), sl.parent >= 0 ? &pp : nullptr, 1.0f,
+                    hlOf(static_cast<int>(i), genreCursor), g.genreName, std::to_string(g.songList.size()) + " 曲", getGenreJacket(jm, renderer, g));
+            if(!items.empty() && items.back().index == static_cast<int>(i) && items.back().kind == StarKind::Genre && static_cast<int>(i) == genreCursor){
+                st.genreX = items.back().p.x; st.genreY = items.back().p.y;
+            }
+        }
+    }
+    else{
+        // ===== 曲の星座へ入る途中（ビッグバンの前）=====
+        if(transEl < 0.0 && songEl < STAR_BANG_MS){
+            const auto genreSlots = genreStarLayout(static_cast<int>(categories.size()));
+            const double m = std::clamp(songEl / STAR_MOVE_MS, 0.0, 1.0);
+            const double e = 1.0 - std::pow(1.0 - m, 3.0);
+            const double c = std::clamp((songEl - STAR_MOVE_MS) / (STAR_BANG_MS - STAR_MOVE_MS), 0.0, 1.0);
+            for(size_t i = 0; i < genreSlots.size(); i++){
+                const StarSlot& sl = genreSlots[i];
+                StarScreen p = starProject(M, sl.lx, sl.ly, sl.lz);
+                const GenreInfo& g = categories[i];
+                if(static_cast<int>(i) == genreCursor){
+                    const float shake = static_cast<float>(c * c * 6.0);
+                    p.x = static_cast<float>(fromX + (cubeX - fromX) * e) + shake * (starHash01(SDL_GetTicks() / 16) - 0.5f) * 2.0f;
+                    p.y = static_cast<float>(fromY + (cubeY - fromY) * e) + shake * (starHash01(SDL_GetTicks() / 16 + 77) - 0.5f) * 2.0f;
+                    p.z = -9999.0f;
+                    const float size = STAR_SIZE * static_cast<float>((1.0 + 0.6 * e) * (1.0 - 0.5 * c * c));
+                    if(c > 0.0){
+                        star_detail::glowDisc(renderer, p.x, p.y, size * (1.5f + 2.0f * static_cast<float>(c)), SDL_Color{255, 255, 255, 255},
+                                              static_cast<float>(220.0 * c * c));
+                        drawMoshBlocks(renderer, p.x, p.y, 80.0f + 180.0f * static_cast<float>(c), static_cast<int>(6 + 24 * c),
+                                       static_cast<float>(0.4 + 0.6 * c), 0.6f, SDL_GetTicks() / 45u);
+                    }
+                    items.push_back({StarKind::Genre, static_cast<int>(i), p, size, 1.0f, 1.0f, static_cast<float>(0.3 + c), 0.0, cubeX, cubeY,
+                                     false, 0.0, "", "", getGenreJacket(jm, renderer, g)});
+                }
+                else{
+                    const double q = std::clamp((songEl - starHash01(static_cast<unsigned>(i) * 7u + 1u) * STAR_BREAK_RAND) / STAR_BREAK_MS, 0.0, 1.0);
+                    if(q < 1.0) items.push_back({StarKind::Genre, static_cast<int>(i), p, STAR_SIZE * p.s * sl.sizeComp, 1.0f, 0.0f, 0.0f, 0.0, cubeX, cubeY,
+                                                 false, std::max(q, 1e-4), "", "", getGenreJacket(jm, renderer, g), sl.lz});
+                }
+            }
+            drawCubeAbsorb(renderer, cubeX, cubeY, songEl / BREAK_TOTAL);
+        }
+        if(transEl < 0.0) drawBigBang(renderer, cubeX, cubeY, songEl - STAR_BANG_MS);   // はじける
+
+        // ===== 曲の星 =====
+        if(genreCursor >= 0 && genreCursor < static_cast<int>(categories.size())){
+            const GenreInfo& g = categories[genreCursor];
+            const auto& songs = g.songList;
+            auto addSong = [&](int si, const StarSlot& sl, const StarScreen* pp){
+                const SongInfo& song = songs[si];
+                addStar(StarKind::Song, si, sl, static_cast<unsigned>(si), pp, 1.0f, hlOf(si, songCursor), song.title,
+                        songLocked(song) ? "LOCKED" : "", getJacket(jm, renderer, song));
+                st.visibleSongs.push_back(si);
+            };
+            if(!g.isAll){
+                auto slots = starLayout(static_cast<int>(songs.size()), STAR_SONG_LAYOUT);
+                addStarDepth(slots, 101u + static_cast<unsigned>(genreCursor));
+                for(size_t i = 0; i < slots.size() && i < songs.size(); i++){
+                    StarScreen pp;
+                    if(slots[i].parent >= 0) pp = starProject(M, slots[slots[i].parent].lx, slots[slots[i].parent].ly, slots[slots[i].parent].lz);
+                    addSong(static_cast<int>(i), slots[i], slots[i].parent >= 0 ? &pp : nullptr);
+                }
+            }
+            else{
+                // ALL：まとまり 3 つずつのページ。10 曲以上のまとまりは 1 つの星にまとめる
+                const auto groups = buildAllGroups(g, sortKey, diffCursor);
+                st.allPages = std::max(1, (static_cast<int>(groups.size()) + ALL_GROUPS_PER_PAGE - 1) / ALL_GROUPS_PER_PAGE);
+                st.allPage = std::clamp(st.allPage, 0, st.allPages - 1);
+                if(st.allExpand >= 0 && st.allExpand < static_cast<int>(groups.size())){
+                    // 開いたまとまり：その曲だけを広く散らす
+                    const auto& mem = groups[st.allExpand].songs;
+                    st.allExpandName = groups[st.allExpand].name;
+                    auto slots = starLayout(static_cast<int>(mem.size()), STAR_ALL_EXPAND_LAYOUT);
+                    addStarDepth(slots, 301u + static_cast<unsigned>(st.allExpand));
+                    for(size_t k = 0; k < slots.size(); k++){
+                        StarScreen pp;
+                        if(slots[k].parent >= 0) pp = starProject(M, slots[slots[k].parent].lx, slots[slots[k].parent].ly, slots[slots[k].parent].lz);
+                        addSong(mem[k], slots[k], slots[k].parent >= 0 ? &pp : nullptr);
+                    }
+                    headers.push_back({starProject(M, 0.0f, -STAR_ALL_EXPAND_LAYOUT.ring0 - 130.0f, 0.0f), groups[st.allExpand].name});
+                }
+                else{
+                    st.allExpand = -1;
+                    // このページのまとまりの星（まとまりごとに、曲の星 or まとめた 1 つの星）
+                    struct Entry{ bool group; int id; };
+                    std::vector<Entry> entries;
+                    std::vector<int> gid;
+                    std::vector<int> pageGroups;
+                    std::vector<bool> hub;
+                    for(int k = 0; k < ALL_GROUPS_PER_PAGE; k++){
+                        const int gi = st.allPage * ALL_GROUPS_PER_PAGE + k;
+                        if(gi >= static_cast<int>(groups.size())) break;
+                        pageGroups.push_back(gi);
+                        const auto& mem = groups[gi].songs;
+                        const bool isHub = static_cast<int>(mem.size()) >= ALL_GROUP_COLLAPSE;
+                        hub.push_back(isHub);
+                        if(isHub){
+                            // まとまりの Cube ＋ ランダムなピックアップ曲（種が同じ間は同じ曲。星が入れ替わるたびに選び直す）
+                            entries.push_back({true, gi});
+                            gid.push_back(k);
+                            std::vector<int> pool = mem;
+                            for(int q = 0; q < ALL_PICKUPS && q < static_cast<int>(pool.size()); q++){
+                                const int left = static_cast<int>(pool.size()) - q;
+                                const int r = q + std::min(left - 1, static_cast<int>(starHash01(st.pickSeed * 7919u + static_cast<unsigned>(gi) * 131u + q) * left));
+                                std::swap(pool[q], pool[r]);
+                                entries.push_back({false, pool[q]});
+                                gid.push_back(k);
+                            }
+                        }
+                        else{
+                            for(int si : mem){ entries.push_back({false, si}); gid.push_back(k); }
+                        }
+                    }
+                    std::vector<StarGroup> geo;
+                    const auto slots = allPageLayout(gid, static_cast<int>(pageGroups.size()), hub, st.pickSeed + 7u * static_cast<unsigned>(st.allPage), &geo);
+                    for(size_t k = 0; k < entries.size(); k++){
+                        StarScreen pp;
+                        if(slots[k].parent >= 0) pp = starProject(M, slots[slots[k].parent].lx, slots[slots[k].parent].ly, slots[slots[k].parent].lz);
+                        const StarScreen* ppp = slots[k].parent >= 0 ? &pp : nullptr;
+                        if(entries[k].group){
+                            const AllGroup& ag = groups[entries[k].id];
+                            const SongInfo& lead = songs[ag.songs.front()];
+                            addStar(StarKind::Group, entries[k].id, slots[k], 700u + entries[k].id, ppp, 1.3f,
+                                    hover == -1000 - entries[k].id ? 0.5f : 0.0f, ag.name, std::to_string(ag.songs.size()) + " 曲",
+                                    getJacket(jm, renderer, lead));
+                        }
+                        else{
+                            addSong(entries[k].id, slots[k], ppp);
+                        }
+                    }
+                    // まとまりの名前（曲だけのまとまりは一番上の星のさらに上。まとまりの Cube は Cube の下に名前が出る）
+                    for(size_t k = 0; k < pageGroups.size() && k < geo.size(); k++){
+                        if(hub[k]) continue;
+                        headers.push_back({starProject(M, geo[k].lx, geo[k].ly, geo[k].lz), groups[pageGroups[k]].name});
+                    }
+                }
+            }
+        }
+    }
+
+    // ===== 線（奥行きに関係なく先に描く）=====
+    for(const auto& it : items){
+        if(it.link <= 0.0 || it.breakQ > 0.0) continue;
+        if(it.kind == StarKind::SortMethod || it.kind == StarKind::SortOrder) continue;
+        const float depthA = std::clamp(1.0f - (it.p.z - it.z0) / 1400.0f, 0.4f, 1.0f);
+        drawStarLine(renderer, it.px, it.py, it.p.x, it.p.y, it.alpha * depthA, static_cast<float>(it.link));
+    }
+
+    // ===== まとまりの名前 =====
+    {
+        const double nameA = std::clamp((el - start - 300.0) / 400.0, 0.0, 1.0);
+        for(const auto& h : headers){
+            drawFitText(renderer, labelFont, h.second, SDL_Color{0, 230, 255, 255}, static_cast<int>(h.first.x), static_cast<int>(h.first.y),
+                        1.05, 320, 1, static_cast<Uint8>(255.0 * nameA * (leaveQ > 0.0 ? 1.0 - leaveQ : 1.0)));
+        }
+    }
+
+    // ===== 星：奥から順に =====
+    std::vector<size_t> order(items.size());
+    for(size_t i = 0; i < order.size(); i++) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b){ return items[a].p.z > items[b].p.z; });
+    if(!breaking) st.snap.clear();
+    for(size_t oi : order){
+        const Item& it = items[oi];
+        if(it.size < 2.0f || it.alpha <= 0.01f) continue;
+        const float depthA = std::clamp(1.0f - (it.p.z - it.z0) / 1400.0f, 0.4f, 1.0f);
+        const float a = it.alpha * depthA;
+        const float size = it.size * (1.0f + 0.14f * it.hl);
+        const float t = tSec + it.index * 0.7f;
+        const bool orbit = (it.kind == StarKind::Song);
+        const bool locked = (it.kind == StarKind::Song) && it.sub == "LOCKED";
+        if(it.breakQ > 0.0){
+            if(it.breakQ < STAR_FADE_BREAK){
+                drawStarCube(renderer, it.p.x, it.p.y, size, t, it.img, a * static_cast<float>(1.0 - it.breakQ / STAR_FADE_BREAK),
+                             orbit, 0.0f, static_cast<float>(it.breakQ * 2.5));
+            }
+            drawStarBreak(renderer, it.p.x, it.p.y, size, it.breakQ, a, static_cast<unsigned>(it.index) + 501u, cubeX, cubeY);
+            continue;
+        }
+        drawStarCube(renderer, it.p.x, it.p.y, size, t, it.img, a * (locked ? 0.55f : 1.0f), orbit, it.hl, it.glitch);
+        if(it.kind == StarKind::SortMethod || it.kind == StarKind::SortOrder){
+            // 選択肢の名前は、星の中に
+            drawFitText(renderer, labelFont, it.label, it.hl >= 1.0f ? SDL_Color{255, 255, 255, 255} : SDL_Color{200, 230, 245, 255},
+                        static_cast<int>(it.p.x), static_cast<int>(it.p.y), 0.85, static_cast<int>(size * 1.6f), 1, static_cast<Uint8>(255.0f * a));
+        }
+        else if(it.p.z > -9000.0f && !it.label.empty()){
+            const int ly = static_cast<int>(it.p.y + size * (orbit ? 0.95f : 0.85f) + 14.0f);
+            drawFitText(renderer, labelFont, it.label, SDL_Color{235, 240, 250, 255}, static_cast<int>(it.p.x), ly, 0.8, 200, 1, static_cast<Uint8>(255.0f * a));
+            if(!it.sub.empty()){
+                drawFitText(renderer, labelFont, it.sub, orbit ? SDL_Color{150, 150, 170, 255} : SDL_Color{150, 200, 230, 255},
+                            static_cast<int>(it.p.x), ly + 26, 0.6, 190, 1, static_cast<Uint8>(255.0f * a));
+            }
+        }
+        if(it.clickable) st.hits.push_back({it.index, SDL_FRect{it.p.x - size * 0.75f, it.p.y - size * 0.75f, size * 1.5f, size * 1.5f}, it.kind});
+        if(!breaking && it.p.z > -9000.0f) st.snap.push_back({it.p.x, it.p.y, size, it.img, a, orbit});   // 次に入れ替わるとき、ここから分解する
+    }
+}
+
+// =====================================================================
+//  並べ替えのマーク（右上）：星と同じガラスの立方体の中に、並べ替えの印（長さの違う 3 本の棒）
+//    下に今の方式（曲の星座：デフォルト・レベル・曲名・スコア ＋ 昇順／降順、ジャンルの星座：ジャンルの並べ方）
+//    押すと、星が一時的に Cube へ吸い込まれて、方式を決める星（上の段）と昇順／降順の星（下の段）が出てくる
+// =====================================================================
+static constexpr float SORT_MARK_X = SCREEN_W - 170.0f, SORT_MARK_Y = 150.0f;
+void draw_SortMark(SDL_Renderer* renderer, TTF_Font* labelFont, bool songMode, SortKey key, bool desc, bool open){
+    int mx = 0, my = 0;
+    SDL_GetMouseState(&mx, &my);
+    const float size = 86.0f;
+    g_hitSortMark = SDL_Rect{static_cast<int>(SORT_MARK_X - size), static_cast<int>(SORT_MARK_Y - size), static_cast<int>(size * 2), static_cast<int>(size * 2)};
+    const bool hov = pointIn(g_hitSortMark, mx, my);
+    const float t = static_cast<float>(SDL_GetTicks()) / 1000.0f;
+    drawStarCube(renderer, SORT_MARK_X, SORT_MARK_Y, size, t * 0.8f, nullptr, 1.0f, true, open ? 1.0f : (hov ? 0.5f : 0.0f));
+    // 並べ替えの印：長さの違う 3 本の棒
+    const SDL_Color c = {220, 250, 255, 255};
+    for(int k = 0; k < 3; k++){
+        const float w = size * (0.42f - k * 0.1f);
+        drawThickLine(renderer, SORT_MARK_X - size * 0.22f, SORT_MARK_Y - size * 0.16f + k * size * 0.16f,
+                      SORT_MARK_X - size * 0.22f + w, SORT_MARK_Y - size * 0.16f + k * size * 0.16f, 3.0f, c);
+    }
+    std::string name;
+    if(songMode){
+        const char* kn = key == SortKey::Default ? "デフォルト" : key == SortKey::Level ? "レベル" : key == SortKey::Title ? "曲名" : "スコア";
+        name = std::string(kn) + (desc ? "  降順" : "  昇順");
+    }
+    else{
+        name = genreSortName(g_genreSort);
+    }
+    drawFitText(renderer, labelFont, "SORT", SDL_Color{0, 230, 255, 255}, static_cast<int>(SORT_MARK_X), static_cast<int>(SORT_MARK_Y + size * 0.95f + 10.0f), 0.8, 200, 1);
+    drawFitText(renderer, labelFont, name, SDL_Color{235, 240, 250, 255}, static_cast<int>(SORT_MARK_X), static_cast<int>(SORT_MARK_Y + size * 0.95f + 38.0f), 0.75, 230, 1);
+}
+
+// =====================================================================
+//  ALL のページの矢印（Cube の左右）とページ番号（Cube の下）
+//    矢印を押す（PageUp / PageDown）と、今の星が Cube に吸い込まれて、次（前）のページのまとまりが霧散する
+//    まとまりを開いている間は、まとまりの名前と「Cube を押すと戻る」を出す
+// =====================================================================
+void draw_AllArrows(SDL_Renderer* renderer, TTF_Font* font, TTF_Font* labelFont, const StarState& st){
+    float cx, cy;
+    showcaseCubeCenter(cx, cy);
+    g_hitAllPrev = g_hitAllNext = SDL_Rect{0, 0, 0, 0};
+    if(st.allExpand >= 0){
+        drawFitText(renderer, labelFont, "Cube を押す / ESC で、まとまりの一覧へ戻る", SDL_Color{150, 170, 190, 255},
+                    static_cast<int>(cx), static_cast<int>(cy + 125.0f), 0.8, 600, 1);
+        return;
+    }
+    int mx = 0, my = 0;
+    SDL_GetMouseState(&mx, &my);
+    const float t = static_cast<float>(SDL_GetTicks()) / 1000.0f;
+    for(int side = -1; side <= 1; side += 2){
+        const float ax = cx + side * 175.0f, ay = cy;
+        const SDL_Rect hit = {static_cast<int>(ax - 45), static_cast<int>(ay - 55), 90, 110};
+        const bool hov = pointIn(hit, mx, my);
+        const float bob = std::sin(t * 3.0f) * 4.0f * side;   // 外へ少しゆれる
+        const float s = hov ? 34.0f : 28.0f;
+        const float tipX = ax + side * s + bob, backX = ax - side * s * 0.6f + bob;
+        const SDL_Color c = {200, 250, 255, static_cast<Uint8>(hov ? 255 : 190)};
+        star_detail::glowDisc(renderer, ax + bob, ay, s * 2.2f, SDL_Color{200, 250, 255, 255}, hov ? 70.0f : 35.0f);
+        for(int k = 0; k < 2; k++){   // 二重の矢印（》）
+            const float off = -side * k * s * 0.55f;
+            drawThickLine(renderer, backX + off, ay - s, tipX + off, ay, 3.0f, c);
+            drawThickLine(renderer, tipX + off, ay, backX + off, ay + s, 3.0f, c);
+        }
+        if(side < 0) g_hitAllPrev = hit; else g_hitAllNext = hit;
+    }
+    drawFitText(renderer, font, std::to_string(st.allPage + 1) + " / " + std::to_string(st.allPages), SDL_Color{235, 245, 255, 255},
+                static_cast<int>(cx), static_cast<int>(cy + 120.0f), 0.8, 240, 1);
+    drawFitText(renderer, labelFont, "[PageUp / PageDown]", SDL_Color{140, 150, 170, 255}, static_cast<int>(cx), static_cast<int>(cy + 158.0f), 0.65, 260, 1);
+}
+
+// =====================================================================
+//  曲のウィンドウ（曲の星を押すと出る）
+//    左：ジャケット絵　右：曲名・作曲者・難易度のマーク（押すと変わる）・自分の記録（ハイスコア・ランク・クリア状況）・
+//    BPM・ノーツ数・譜面製作者　下：PLAY・AUTO・試聴・設定のボタン
+//    出てくるときは、ほかのウィンドウと同じく Cube から作り出す（QuarryReveal.h）
+// =====================================================================
+static const SDL_Rect SONG_WIN = {360, 140, 1200, 780};
+static SDL_Texture* g_songWinLayer = nullptr;
+
+// 譜面のノーツ数（読んだものは覚えておく）
+static int countChartNotes(const std::string& scorePath, int fileIndex){
+    static std::unordered_map<std::string, int> cache;
+    const std::string key = scorePath + "#" + std::to_string(fileIndex);
+    auto it = cache.find(key);
+    if(it != cache.end()) return it->second;
+    int n = 0;
+    std::ifstream in(toUtf8Path(scorePath));
+    if(in.is_open()){
+        try{
+            json j;
+            in >> j;
+            const json* root = &j;
+            if(j.contains("difficulties") && j.at("difficulties").is_array()){
+                const auto& d = j.at("difficulties");
+                if(fileIndex >= 0 && static_cast<size_t>(fileIndex) < d.size()) root = &d[fileIndex];
+            }
+            if(root->contains("notes") && root->at("notes").is_array()) n = static_cast<int>(root->at("notes").size());
+        }
+        catch(const json::exception&){}
+    }
+    cache.emplace(key, n);
+    return n;
+}
+
+static void drawSongWinButton(SDL_Renderer* renderer, TTF_Font* font, const SDL_Rect& r, const std::string& label,
+                              bool primary, bool on){
+    int mx = 0, my = 0;
+    SDL_GetMouseState(&mx, &my);
+    const bool hov = pointIn(r, mx, my);
+    const SDL_Color fill = primary ? SDL_Color{0, 170, 220, static_cast<Uint8>(hov ? 230 : 190)}
+                                   : (on ? SDL_Color{0, 120, 160, 210} : SDL_Color{20, 30, 50, static_cast<Uint8>(hov ? 230 : 190)});
+    drawItemFrame(renderer, r, fill, SDL_Color{0, 220, 255, 255}, hov ? 3 : 2);
+    drawFitText(renderer, font, label, primary ? SDL_Color{255, 255, 255, 255} : SDL_Color{220, 240, 255, 255},
+                r.x + r.w / 2, r.y + r.h / 2, primary ? 0.95 : 0.7, r.w - 20, 1);
+}
+
+static void drawSongWinBody(SDL_Renderer* renderer, TTF_Font* font, TTF_Font* labelFont, JacketManager& jm,
+                            const SongInfo& song, int diffIndex, bool autoplay){
+    const SDL_Rect w = SONG_WIN;
+    PanelWindow pw;
+    pw.title = "MUSIC";
+    pw.x = w.x; pw.y = w.y; pw.w = w.w; pw.h = w.h;
+    pw.titleAlpha = 1.0;
+    pw.initialized = true;
+    drawPanelBack(renderer, labelFont, pw, true);   // ほかのウィンドウと同じ見た目（タブ付き）
+
+    // 左：ジャケット
+    const SDL_Rect jr = {w.x + 50, w.y + 60, 440, 440};
+    if(SDL_Texture* jt = getJacket(jm, renderer, song)) SDL_RenderCopy(renderer, jt, nullptr, &jr);
+    drawItemFrame(renderer, jr, SDL_Color{0, 0, 0, 0}, SDL_Color{0, 220, 255, 255}, 2);
+    if(songLocked(song)){
+        SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(renderer, 0, 0, 0, 150);
+        SDL_RenderFillRect(renderer, &jr);
+        drawFitText(renderer, font, "LOCKED", SDL_Color{200, 200, 215, 255}, jr.x + jr.w / 2, jr.y + jr.h / 2, 1.0, jr.w - 40, 1);
+    }
+
+    // 右の列
+    const int X = w.x + 540, RW = w.w - 540 - 50;
+    drawFitText(renderer, font, song.title, SDL_Color{255, 255, 255, 255}, X, w.y + 85, 1.05, RW, 0);
+    drawFitText(renderer, labelFont, "COMPOSER   " + song.composer, SDL_Color{200, 220, 235, 255}, X, w.y + 140, 1.0, RW, 0);
+
+    // 難易度のマーク（選曲画面と同じマーク。押すと変わる）
+    g_hitDiffMarks.clear();
+    const DifficultyInfo* diff = nullptr;
+    if(!song.difficulties.empty()){
+        const int n = static_cast<int>(song.difficulties.size());
+        const float step = std::min(116.0f, static_cast<float>(RW) / std::max(1, n));
+        int mx = 0, my = 0;
+        SDL_GetMouseState(&mx, &my);
+        const int cy = w.y + 235;
+        for(int i = 0; i < n; i++){
+            const float x = X + step * (i + 0.5f);
+            const bool sel = (i == diffIndex);
+            const SDL_Rect hit = {static_cast<int>(x - step * 0.5f), cy - 50, static_cast<int>(step), 100};
+            const bool hov = pointIn(hit, mx, my);
+            const float size = 64.0f * (sel ? 1.25f : (hov ? 1.08f : 1.0f));
+            drawDiffMark(renderer, x, static_cast<float>(cy), size, difficultyColor(song.difficulties[i].name), sel ? 1.0 : 0.55,
+                         static_cast<uint32_t>(i) + 700u, isSixLineDifficulty(song.difficulties[i].name));
+            drawFitText(renderer, font, song.difficulties[i].level, HOLO_FRONT_COLOR, static_cast<int>(x), cy, sel ? 0.66 : 0.52,
+                        static_cast<int>(size * 1.2f), 1, static_cast<Uint8>(sel ? 255 : 180));
+            g_hitDiffMarks.push_back(hit);
+        }
+        diff = &song.difficulties[std::clamp(diffIndex, 0, n - 1)];
+        drawFitText(renderer, font, diff->name, difficultyColor(diff->name), X, w.y + 320, 0.85, RW / 2, 0);
+        drawFitText(renderer, labelFont, "Lv." + diff->level, SDL_Color{235, 235, 245, 255}, X + RW / 2, w.y + 320, 1.1, RW / 2, 0);
+    }
+
+    // 自分の記録
+    const int fileIndex = diff ? diff->fileIndex : 0;
+    const SongRecord rec = loadRecord(song.scorePath, fileIndex);
+    {
+        const SDL_Rect box = {X, w.y + 360, RW, 150};
+        drawItemFrame(renderer, box, SDL_Color{10, 20, 35, 170}, SDL_Color{0, 150, 200, 255}, 2);
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%07d", rec.score);
+        drawFitText(renderer, labelFont, "HIGH SCORE", SDL_Color{150, 170, 190, 255}, box.x + 24, box.y + 32, 1.0, 300, 0);
+        drawFitText(renderer, font, rec.plays > 0 ? buf : "-------", SDL_Color{255, 255, 255, 255}, box.x + 24, box.y + 85, 1.1, 320, 0);
+        const std::string rank = rec.plays > 0 ? recordRank(rec.score) : "-";
+        drawFitText(renderer, labelFont, "RANK", SDL_Color{150, 170, 190, 255}, box.x + 380, box.y + 32, 1.0, 120, 0);
+        drawFitText(renderer, font, rank, rec.plays > 0 ? recordRankColor(rank) : SDL_Color{120, 120, 140, 255},
+                    box.x + 380, box.y + 85, 1.25, 150, 0);
+        const char* clear = rec.sap ? "S-ALL PERFECT" : rec.ap ? "ALL PERFECT" : rec.fc ? "FULL COMBO" : rec.plays > 0 ? "CLEAR" : "NO PLAY";
+        const SDL_Color cc = rec.sap ? SDL_Color{255, 235, 150, 255} : rec.ap ? SDL_Color{255, 215, 0, 255}
+                           : rec.fc ? SDL_Color{0, 255, 255, 255} : rec.plays > 0 ? SDL_Color{0, 255, 120, 255} : SDL_Color{120, 120, 140, 255};
+        drawFitText(renderer, labelFont, "STATUS", SDL_Color{150, 170, 190, 255}, box.x + 24, box.y + 128, 1.0, 120, 0);
+        drawFitText(renderer, labelFont, clear, cc, box.x + 130, box.y + 128, 1.1, RW - 160, 0);
+    }
+
+    // BPM・ノーツ数・譜面製作者
+    {
+        char bpm[32];
+        std::snprintf(bpm, sizeof(bpm), "BPM %.0f", song.bpm);
+        const int notes = countChartNotes(song.scorePath, fileIndex);
+        const std::string creator = (diff && !diff->chartCreator.empty()) ? diff->chartCreator : song.ChartCreator;
+        drawFitText(renderer, labelFont, std::string(bpm) + "    NOTES " + std::to_string(notes), SDL_Color{220, 235, 250, 255},
+                    X, w.y + 545, 1.05, RW, 0);
+        drawFitText(renderer, labelFont, "CHART   " + creator, SDL_Color{0, 255, 255, 255}, X, w.y + 585, 1.0, RW, 0);
+        drawFitText(renderer, labelFont, "LENGTH   " + songLengthLabel(song), SDL_Color{200, 220, 235, 255}, w.x + 50, w.y + 530, 1.0, 440, 0);
+    }
+
+    // ボタン
+    const int by = w.y + w.h - 150;
+    g_hitPlay       = {w.x + 50, by, 360, 80};
+    g_hitAuto       = {w.x + 440, by, 210, 80};
+    g_hitPreviewBtn = {w.x + 680, by, 210, 80};
+    g_hitSetting    = {w.x + 920, by, 230, 80};
+    drawSongWinButton(renderer, font, g_hitPlay, "PLAY", true, false);
+    drawSongWinButton(renderer, font, g_hitAuto, autoplay ? "AUTO: ON" : "AUTO: OFF", false, autoplay);
+    drawSongWinButton(renderer, font, g_hitPreviewBtn, "試聴", false, false);
+    drawSongWinButton(renderer, font, g_hitSetting, "設定", false, false);
+    drawFitText(renderer, labelFont, "[ENTER]:プレイ   [←→]:難易度   [Ctrl+ENTER]:オート   [F2]:設定   [ESC]:閉じる",
+                SDL_Color{150, 150, 170, 255}, w.x + w.w / 2, w.y + w.h - 40, 0.9, w.w - 80, 1);
+}
+
+void draw_SongWindow(SDL_Renderer* renderer, TTF_Font* font, TTF_Font* labelFont, JacketManager& jm,
+                     const SongInfo& song, int diffIndex, bool autoplay, double openMs){
+    // 後ろを少し暗くする
+    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(renderer, 0, 0, 0, static_cast<Uint8>(110.0 * std::min(1.0, openMs / 200.0)));
+    const SDL_Rect full = {0, 0, SCREEN_W, SCREEN_H};
+    SDL_RenderFillRect(renderer, &full);
+
+    if(!QuarryReveal::done(openMs)){
+        if(!g_songWinLayer) g_songWinLayer = quarryMakeLayer(renderer);
+        if(g_songWinLayer){
+            SDL_Texture* prev = quarryBeginLayer(renderer, g_songWinLayer);
+            drawSongWinBody(renderer, font, labelFont, jm, song, diffIndex, autoplay);
+            SDL_SetRenderTarget(renderer, prev);
+            float cubeX, cubeY;
+            showcaseCubeCenter(cubeX, cubeY);
+            const SDL_Rect area = {SONG_WIN.x - 8, SONG_WIN.y - 50, SONG_WIN.w + 16, SONG_WIN.h + 58};
+            QuarryReveal::draw(renderer, g_songWinLayer, SONG_WIN, area, cubeX, cubeY, openMs);
+            g_hitPlay = g_hitAuto = g_hitPreviewBtn = g_hitSetting = SDL_Rect{0, 0, 0, 0};   // できあがるまでは押せない
+            g_hitDiffMarks.clear();
+            return;
+        }
+    }
+    drawSongWinBody(renderer, font, labelFont, jm, song, diffIndex, autoplay);
+}
+
+void destroySongWindow(){
+    if(g_songWinLayer) SDL_DestroyTexture(g_songWinLayer);
+    g_songWinLayer = nullptr;
 }

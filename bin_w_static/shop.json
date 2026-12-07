@@ -1,0 +1,37 @@
+{
+  "freeGenres": [
+    "Primary"
+  ],
+  "lane": [
+    {
+      "desc": "いつものレーン",
+      "id": "lane_standard",
+      "name": "スタンダード",
+      "price": 0
+    },
+    {
+      "desc": "方眼の線が流れるレーン",
+      "id": "lane_grid",
+      "name": "グリッド",
+      "price": 400
+    },
+    {
+      "desc": "星が流れるレーン",
+      "id": "lane_galaxy",
+      "name": "ギャラクシー",
+      "price": 700
+    }
+  ],
+  "skin": [
+    {
+      "desc": "ブラウン管を通したような Cube 色のノーツ",
+      "id": "hologram",
+      "name": "hologram"
+    }
+  ],
+  "skinCatalog": 2,
+  "skinPrice": 30000,
+  "songPrice": 100,
+  "songPrices": {},
+  "tapSoundPrice": 10000
+}

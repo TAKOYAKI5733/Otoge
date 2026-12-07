@@ -1,7 +1,7 @@
 {
   "bassZoom": true,
-  "bgmVolume": 70,
-  "fpsAuto": false,
+  "bgmVolume": 80,
+  "fpsAuto": true,
   "fpsCap": 0,
   "keyBeamPercent": 62,
   "keyBindings": [
@@ -15,14 +15,14 @@
   "laneCoverPercent": 0,
   "laneRoll": true,
   "laneTiltDeg": 45.0,
-  "noteSpeedRate": 1.8,
-  "offsetMs": 75.0,
+  "noteSpeedRate": 1.7000000000000002,
+  "offsetMs": 97.0,
   "seVolume": 100,
   "showFastLate": true,
-  "showTimingMs": true,
+  "showTimingMs": false,
   "streamMode": false,
   "tapSound": "*off*",
   "visualOffsetMs": 0.0,
-  "vsync": true,
+  "vsync": false,
   "windowMode": 2
 }

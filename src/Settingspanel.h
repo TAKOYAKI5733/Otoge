@@ -86,6 +86,7 @@ public:
             // 表示モードを変えると Hz が変わることがある（フルスクリーンは一番高い Hz を選ぶ）ので、
             // FPS 自動が ON ならその場で選び直す
             if(s.fpsAuto) g_framePacer.setAutoCap(true, window);
+            g_framePacer.setVsync(s.vsync, window, g_streamMode);   // 配信モードが変わった → VSync への任せ方も変わる
         }
         savePlayerSettings(s);
     }
@@ -496,6 +497,7 @@ private:
             case ROW_VSYNC:
                 s.vsync = !s.vsync;
                 SDL_RenderSetVSync(renderer, s.vsync ? 1 : 0);
+                g_framePacer.setVsync(s.vsync, SDL_RenderGetWindow(renderer), g_streamMode);   // FramePacer.h
                 break;
 
             case ROW_FPS_AUTO:

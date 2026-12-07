@@ -216,10 +216,20 @@ private:
             // この行の範囲にかかる塊の左右の端（左から順に）
             Chunk sorted[CHUNK_MAX];
             int c = 0;
-            for(int i = 0; i < chunkCount; i++){
+            for(int i = 0; i < chunkCount && c < CHUNK_MAX; i++){
                 if(chunks[i].src.y < y1 && chunks[i].src.y + chunks[i].src.h > y0) sorted[c++] = chunks[i];
             }
-            std::sort(sorted, sorted + c, [](const Chunk& a, const Chunk& b){ return a.src.x < b.src.x; });
+            // 左から順に並べる（多くても CHUNK_MAX 個なので、1 つずつ入れていく並べ方で足りる。
+            //   std::sort だと、GCC が配列の外を触るかもしれないと誤って警告を出すので使わない）
+            for(int i = 1; i < c; i++){
+                const Chunk t = sorted[i];
+                int j = i - 1;
+                while(j >= 0 && sorted[j].src.x > t.src.x){
+                    sorted[j + 1] = sorted[j];
+                    j--;
+                }
+                sorted[j + 1] = t;
+            }
             int x = ax;
             for(int i = 0; i < c; i++){
                 const int l = std::max(x, sorted[i].src.x);
@@ -241,12 +251,20 @@ private:
             int cuts[2 * CHUNK_MAX + 2];
             int m = 0;
             cuts[m++] = top;
-            for(int i = 0; i < chunkCount; i++){
+            for(int i = 0; i < chunkCount && i < CHUNK_MAX; i++){
                 cuts[m++] = chunks[i].src.y;
                 cuts[m++] = chunks[i].src.y + chunks[i].src.h;
             }
             cuts[m++] = solidBot;
-            std::sort(cuts, cuts + m);
+            for(int i = 1; i < m; i++){
+                const int t = cuts[i];
+                int j = i - 1;
+                while(j >= 0 && cuts[j] > t){
+                    cuts[j + 1] = cuts[j];
+                    j--;
+                }
+                cuts[j + 1] = t;
+            }
             for(int i = 0; i + 1 < m; i++) copyRow(std::clamp(cuts[i], top, solidBot), std::clamp(cuts[i + 1], top, solidBot));
         }
 

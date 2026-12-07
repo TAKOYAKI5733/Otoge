@@ -19,7 +19,8 @@ enum class GameScene{
     Calibration,
     KeyConfig,
     NoteSetting,  // ノーツの詳細設定（NoteSettingScene.cpp）
-    Menu          // メニュー画面（MenuScene.cpp）：タイトルの次。PLAY / SHOP / STORY / CREATE / SETTING
+    Menu,         // メニュー画面（MenuScene.cpp）：タイトルの次。PLAY / SHOP / STORY / CREATE / SETTING
+    Shop          // SHOP 画面（ShopScene.cpp）：楽曲の解放・ノーツスキン・レーン・ノーツ音を Cube で買う
 };
 
 struct TimingSample{
@@ -32,6 +33,7 @@ struct ResultData{
     int maxCombo = 0;
     bool isAP = false;
     bool isFC = false;
+    bool isSAP = false;   // S-ALL PERFECT（全部 S-PERFECT）
     int perfectCount = 0;
     int goodCount = 0;
     int badCount = 0;
@@ -105,6 +107,7 @@ GameScene titleScene(SDL_Window* window, SDL_Renderer* renderer);
 // メニュー画面（MenuScene.cpp）。CREATE を選んだときは outSelectedScorePath を空にして ChartCreate を返す
 GameScene menuScene(SDL_Window* window, SDL_Renderer* renderer, PlayerSettings& playerSettings, std::string& outSelectedScorePath);
 GameScene keyConfigScene(SDL_Window* window, SDL_Renderer* renderer, PlayerSettings& settings);
+GameScene shopScene(SDL_Window* window, SDL_Renderer* renderer, PlayerSettings& playerSettings);   // 戻る画面は g_shopReturnScene（ShopData.h）
 GameScene noteSettingScene(SDL_Window* window, SDL_Renderer* renderer, PlayerSettings& playerSettings);
 
 #endif

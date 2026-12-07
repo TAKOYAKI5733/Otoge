@@ -9,8 +9,13 @@
 #include "Play/drawFrame.h"
 #include "Play/LaneTilt.h"
 #include "Play/PlayBackground.h"
+#include "Play/CyberTerrain.h"
+#include "Play/OutroStage.h"      // 地形の世界の Cube（いつも地平線の向こうにある）
 #include "Play/FalseNotes.h"      // false ノーツ（見た目だけのノーツ）
 #include "Play/BSpeedEvent.h"     // B_SpeedEvent：スクロール位置 S(t)
+#include "Play/GemRender.h"   // Cube を CG のように描く（ガラスの外・光る中）
+#include "Play/BurstFx.h"         // 破裂エフェクト（S-PERFECT の色。BURST_SQ_ の値）
+#include "Play/NoteSkin.h"        // ノーツスキン（hologram：ブラウン管を通したような Cube の色）
 #include "Play/GlitchLayer.h"      // 始まりの演出：レーンをグリッチで出す   // 背景：藍色を含んだ灰色 ＋ 真ん中にぼかしたジャケット
 
 constexpr SDL_Color kPerfectColor = {250, 250, 150, 255};
@@ -94,6 +99,73 @@ inline void drawHoloJudgeText(SDL_Renderer* r, SDL_Texture* tex, int srcW, int s
     SDL_SetTextureAlphaMod(tex, 255);
 }
 
+// ===== コンボ数のホログラム（判定文字のホログラムと同じ作り） =====
+//   ・濃さ：今までの濃さ（JUDGE_COMBO_ALPHA。増えた直後の薄さも同じ）のまま、ほんの少し明るさをゆらす
+//   ・走査線：数字・「COMBO」を JUDGE_HOLO_LINE px の横の帯に分けて貼り、1 本おきに薄くする（帯はゆっくり下へ流れる）
+//   ・グリッチ：JUDGE_HOLO_GLITCH_SLOT_MS ごとに JUDGE_HOLO_GLITCH_CHANCE の確率で、横の帯が左右にずれ、赤と青の色ずれが重なる
+//     ずれる帯の高さの位置は、数字・「COMBO」の高さに対する割合で決めるので、全部の文字が同じ所でずれる
+//   ・S-ALL PERFECT 中：帯ごとに、S-PERFECT の文字と同じ色（上が黄色・下が水色。Play/BurstFx.h の sPerfectColorAt）にする
+struct ComboHolo{
+    double flick = 1.0;
+    bool   glitch = false;
+    double gv0 = 0.0, gv1 = 0.0;   // ずらす帯（文字の高さに対する割合）
+    int    shift = 0;
+    int    off = 0;                // 走査線の流れ(px)
+};
+inline ComboHolo comboHoloNow(){
+    ComboHolo g;
+    const Uint32 ticks = SDL_GetTicks();
+    const double t = ticks / 1000.0;
+    g.flick = 0.93 + 0.07 * std::sin(t * 10.0 + 1.3) * std::sin(t * 3.3);
+    const uint32_t slot = ticks / JUDGE_HOLO_GLITCH_SLOT_MS;
+    g.glitch = judgeHoloHash(slot * 2654435761u + 911u) < JUDGE_HOLO_GLITCH_CHANCE;
+    if(g.glitch){
+        const double gh = 0.15 + 0.2 * judgeHoloHash(slot * 37u + 3u);
+        g.gv0 = (1.0 - gh) * judgeHoloHash(slot * 37u + 5u);
+        g.gv1 = g.gv0 + gh;
+        g.shift = (judgeHoloHash(slot * 37u + 7u) < 0.5 ? -1 : 1) * (4 + static_cast<int>(judgeHoloHash(slot * 37u + 9u) * 8.0));
+    }
+    g.off = static_cast<int>(std::fmod(t * JUDGE_HOLO_LINE_SPEED, JUDGE_HOLO_LINE * 2.0));
+    return g;
+}
+// tex（元の大きさ srcW × srcH）を dst に描く。color：ふつうの色（sPerfect のときは使わない）、alpha：濃さ（0〜255）
+inline void drawHoloComboTex(SDL_Renderer* r, SDL_Texture* tex, int srcW, int srcH, const SDL_Rect& dst,
+                             SDL_Color color, bool sPerfect, double alpha, const ComboHolo& g){
+    if(!tex || srcW <= 0 || srcH <= 0) return;
+    const double baseA = alpha * g.flick;
+    const double sy = static_cast<double>(dst.h) / srcH;
+    const int gy0 = static_cast<int>(g.gv0 * srcH), gy1 = static_cast<int>(g.gv1 * srcH);
+
+    // 色ずれ（グリッチ中だけ。赤を左・青を右に、うすく重ねる）
+    if(g.glitch){
+        SDL_SetTextureAlphaMod(tex, static_cast<Uint8>(baseA * 0.45));
+        SDL_SetTextureColorMod(tex, 255, 60, 90);
+        SDL_Rect d1 = {dst.x - 4, dst.y, dst.w, dst.h};
+        SDL_RenderCopy(r, tex, nullptr, &d1);
+        SDL_SetTextureColorMod(tex, 60, 170, 255);
+        SDL_Rect d2 = {dst.x + 4, dst.y, dst.w, dst.h};
+        SDL_RenderCopy(r, tex, nullptr, &d2);
+    }
+
+    // 本体：横の帯に分けて貼る（1 本おきに薄く＝走査線）
+    for(int y = -g.off; y < srcH; y += JUDGE_HOLO_LINE){
+        const int y0 = std::max(0, y), y1 = std::min(srcH, y + JUDGE_HOLO_LINE);
+        if(y1 <= y0) continue;
+        const bool dim = (((y + g.off) / JUDGE_HOLO_LINE) & 1) != 0;
+        const SDL_Color c = sPerfect ? sPerfectColorAt((y0 + y1) * 0.5f / srcH, 255) : color;
+        SDL_SetTextureColorMod(tex, c.r, c.g, c.b);
+        SDL_SetTextureAlphaMod(tex, static_cast<Uint8>(std::clamp(baseA * (dim ? JUDGE_HOLO_LINE_DIM : 1.0), 0.0, 255.0)));
+        const int dx = (g.glitch && y0 < gy1 && y1 > gy0) ? g.shift : 0;
+        SDL_Rect src = {0, y0, srcW, y1 - y0};
+        const int dy0 = dst.y + static_cast<int>(std::lround(y0 * sy));
+        const int dy1 = dst.y + static_cast<int>(std::lround(y1 * sy));
+        SDL_Rect d = {dst.x + dx, dy0, dst.w, std::max(1, dy1 - dy0)};
+        SDL_RenderCopy(r, tex, &src, &d);
+    }
+    SDL_SetTextureColorMod(tex, 255, 255, 255);
+    SDL_SetTextureAlphaMod(tex, 255);
+}
+
 // 終わりで少し行き過ぎてから戻るイージング（1.0 を一度超えて 1.0 に収まる）
 inline double easeOutBack(double t){
     const double c1 = 1.70158;
@@ -143,31 +215,119 @@ inline constexpr float NOTE_3D_FULL_DEG      = 45.0f;   // この角度以上で
 inline constexpr float NOTE_3D_DEPTH_PX      = 5.0f;    // 側面の厚み
 inline constexpr float NOTE_3D_SIDE_DARKEN   = 0.45f;   // 側面の明るさ（ノーツの色の何倍か）
 
-// ===== 破裂エフェクトの、重なった四角 =====
-//   判定ラインで、大きさの違う 3 つの四角（ひし形）が回りながら広がって消える
-//     ・大きい四角ほど濃く、小さくなるほど透明になる（BURST_SQ_ALPHA）
-//     ・傾けているときは、大きい四角ほど高く浮かせる（BURST_SQ_LIFT_PX だけ奥へずらす）
-//       ＋ 一番大きい四角の影をレーンに落とす → 重なった板が浮いているように見える
-//   四角はレーンの面に置いた形で描くので、傾けると奥に倒れて見える（レーンやノーツと同じ見え方）
-inline constexpr int   BURST_SQ_COUNT = 3;
-inline constexpr float BURST_SQ_SIZE[BURST_SQ_COUNT]    = {1.00f, 0.66f, 0.40f};   // 大きさ（一番大きい四角に対する割合）
-inline constexpr float BURST_SQ_ALPHA[BURST_SQ_COUNT]   = {1.00f, 0.55f, 0.28f};   // 濃さ（小さいほど透明）
-inline constexpr float BURST_SQ_LIFT_PX[BURST_SQ_COUNT] = {26.0f, 13.0f, 4.0f};    // 傾けたときに浮かせる高さ(px、判定ラインで)
-inline constexpr float BURST_SQ_SPIN[BURST_SQ_COUNT]    = {0.35f, -0.55f, 0.80f};  // 消えるまでに回る角度(ラジアン)。向きを交互に
-inline constexpr float BURST_SQ_THICK[BURST_SQ_COUNT]   = {3.0f, 2.5f, 2.0f};      // 線の太さ(px)
-inline constexpr float BURST_SQ_START = 0.50f;   // 出た瞬間の大きさ（ノーツの幅の何倍か）
-inline constexpr float BURST_SQ_GROW  = 0.55f;   // 消えるまでに、さらにノーツの幅の何倍ぶん広がるか
-inline constexpr Uint8 BURST_SQ_SHADOW_A = 70;   // 一番大きい四角の影の濃さ
+// ===== 破裂エフェクトの、重なった四角（BURST_SQ_ の値）は Play/BurstFx.h（SHOP のプレビューと共通） =====
 
 // ===== ロングを押している間の、回り続ける四角 =====
 //   始点の破裂のうち「重なった四角」だけを残して、押している間ずっと判定ラインの所で回し続ける
-//   ・回る速さは一定（等速）。下の（低い・小さい）四角ほど速く回る。向きは破裂と同じく交互
+//   ・破裂と同じ形：ノーツの外形の枠（回らない）＋ 大きさの違う 3 つの四角（ひし形）
+//   ・色は始点の判定の色（S-PERFECT は上が黄色・下が水色、PERFECT は黄色、GOOD は水色、FAIR は緑）
+//   ・回る速さは一定（等速）。下の（低い・小さい）四角ほど速く回る。向きは隣どうしで逆（HOLD_SQ_DIR）
 //   ・押し始めは破裂と同じ大きさから少し広がって止まる（破裂の四角がそのまま残ったように見える）
 //   ・傾けているときは、破裂と同じく大きい四角ほど高く浮かせ、一番大きい四角の影をレーンに落とす
 inline constexpr float HOLD_SQ_SPEED[BURST_SQ_COUNT] = {1.2f, 1.9f, 2.8f};   // 回る速さ(ラジアン/秒)。[0] = 一番大きい（一番上）
 inline constexpr float HOLD_SQ_GROW   = 0.45f;   // 押し始めから広がる量（BURST_SQ_GROW の何倍まで広がって止まるか）
 inline constexpr double HOLD_SQ_GROW_MS = 220.0; // 広がりきるまでの時間
+// ===== 破裂のまぶしい光（グレア） =====
+//   叩いた瞬間、判定の色の大きな丸い光・白い芯・横（と少し縦）に伸びる光の筋を、足す混ぜ方で重ねる。
+//   破裂の時間のうち最初の GLARE_P の割合だけ光り、(1 − 進み)² で一気に暗くなる（一瞬まぶしく感じる）
+//   size：光の基準の大きさ（ノーツの幅。傾けているときは、遠近で小さくなった幅）
+//
+//   ■ 少しだけグリッチ（サイバー感）：色は判定の色のまま
+//     ・光を横に細く切った帯が、何本か左右にずれて重なる（GLARE_GLITCH_BANDS 本。ずれ方は短い時間ごとに変わる）
+//     ・横の光の筋が、たまに上下に少しずれた所にもう 1 本出る
+//     ずれ方は seed（ノーツごとの数）と時間の区切りで決まる乱数なので、同じノーツの中ではちらつき方が毎フレーム変わらない
+inline constexpr float GLARE_P          = 0.30f;   // 光っている長さ（破裂の時間の割合）
+inline constexpr float GLARE_GLOW_R     = 1.15f;   // 判定の色の丸い光の半径（size の何倍か）
+inline constexpr float GLARE_GLOW_A     = 170.0f;  // その濃さ
+inline constexpr float GLARE_CORE_R     = 0.38f;   // 白い芯の半径
+inline constexpr float GLARE_CORE_A     = 235.0f;
+inline constexpr float GLARE_STREAK_W   = 2.4f;    // 横の光の筋の長さ（中心から片側、size の何倍か）
+inline constexpr float GLARE_STREAK_H   = 7.0f;    // 横の光の筋の太さ（中心で, px）
+inline constexpr float GLARE_STREAK_A   = 220.0f;
+inline constexpr int   GLARE_GLITCH_BANDS = 3;     // 左右にずれる帯の数
+inline constexpr float GLARE_GLITCH_SHIFT = 0.35f; // 帯がずれる最大（size の何倍か）
+inline constexpr float GLARE_GLITCH_A     = 120.0f;// 帯の濃さ
+inline constexpr int   GLARE_GLITCH_STEPS = 6;     // 光っている間に、ずれ方が何回変わるか
+
+// 真ん中が c・ふちが透明の丸い光（足す混ぜ方）
+inline void drawGlareDisc(SDL_Renderer* r, float x, float y, float rad, SDL_Color c, float a){
+    if(a <= 0.5f || rad <= 1.0f) return;
+    constexpr int SEG = 28;
+    SDL_Vertex v[SEG + 2];
+    int idx[SEG * 3];
+    v[0] = {{x, y}, SDL_Color{c.r, c.g, c.b, static_cast<Uint8>(std::min(a, 255.0f))}, {0, 0}};
+    for(int k = 0; k <= SEG; k++){
+        const float t = 6.2831853f * k / SEG;
+        v[k + 1] = {{x + std::cos(t) * rad, y + std::sin(t) * rad}, SDL_Color{c.r, c.g, c.b, 0}, {0, 0}};
+    }
+    for(int k = 0; k < SEG; k++){ idx[k * 3] = 0; idx[k * 3 + 1] = k + 1; idx[k * 3 + 2] = k + 2; }
+    SDL_RenderGeometry(r, nullptr, v, SEG + 2, idx, SEG * 3);
+}
+// 細長いひし形の光の筋：真ん中が c、両端と上下のふちが透明
+inline void drawGlareStreak(SDL_Renderer* r, float x, float y, float halfW, float halfH, SDL_Color c, float a){
+    if(a <= 0.5f || halfW <= 1.0f) return;
+    const SDL_Color on = {c.r, c.g, c.b, static_cast<Uint8>(std::min(a, 255.0f))}, off = {c.r, c.g, c.b, 0};
+    const SDL_Vertex v[5] = {{{x, y}, on, {0, 0}}, {{x - halfW, y}, off, {0, 0}}, {{x, y - halfH}, off, {0, 0}},
+                             {{x + halfW, y}, off, {0, 0}}, {{x, y + halfH}, off, {0, 0}}};
+    const int idx[12] = {0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 1};
+    SDL_RenderGeometry(r, nullptr, v, 5, idx, 12);
+}
+inline float glareHash01(uint32_t x){
+    x ^= x >> 16; x *= 0x7feb352dU; x ^= x >> 15; x *= 0x846ca68bU; x ^= x >> 16;
+    return (x & 0xFFFFFF) / 16777215.0f;
+}
+// 横に細い四角（足す混ぜ方のまま。両端だけ透明にして、切った帯がなじむように）
+inline void drawGlareBand(SDL_Renderer* r, float x, float y, float halfW, float h, SDL_Color c, float a){
+    if(a <= 0.5f || halfW <= 1.0f || h <= 0.0f) return;
+    const SDL_Color on = {c.r, c.g, c.b, static_cast<Uint8>(std::min(a, 255.0f))}, off = {c.r, c.g, c.b, 0};
+    const float edge = halfW * 0.25f;
+    const SDL_Vertex v[8] = {{{x - halfW, y}, off, {0, 0}}, {{x - halfW + edge, y}, on, {0, 0}}, {{x + halfW - edge, y}, on, {0, 0}}, {{x + halfW, y}, off, {0, 0}},
+                             {{x - halfW, y + h}, off, {0, 0}}, {{x - halfW + edge, y + h}, on, {0, 0}}, {{x + halfW - edge, y + h}, on, {0, 0}}, {{x + halfW, y + h}, off, {0, 0}}};
+    const int idx[18] = {0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6};
+    SDL_RenderGeometry(r, nullptr, v, 8, idx, 18);
+}
+// p：破裂の進み（0〜1）。glow：丸い光の色、streak：光の筋の色、seed：グリッチのずれ方を決める数
+inline void drawBurstGlare(SDL_Renderer* r, float x, float y, float size, float p, SDL_Color glow, SDL_Color streak, uint32_t seed = 0){
+    if(p >= GLARE_P) return;
+    const float q = p / GLARE_P;
+    const float k = (1.0f - q) * (1.0f - q);          // 一気に暗くなる
+    const float grow = 1.0f - (1.0f - q) * (1.0f - q) * (1.0f - q);   // はじめ速く広がる
+    // 白っぽくした判定の色（芯と筋の真ん中を、まぶしく見せる）
+    auto whiten = [](SDL_Color c, float w){
+        return SDL_Color{static_cast<Uint8>(c.r + (255 - c.r) * w), static_cast<Uint8>(c.g + (255 - c.g) * w),
+                         static_cast<Uint8>(c.b + (255 - c.b) * w), 255};
+    };
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_ADD);
+    drawGlareDisc(r, x, y, size * GLARE_GLOW_R * (0.7f + 0.5f * grow), glow, GLARE_GLOW_A * k);
+    drawGlareStreak(r, x, y, size * GLARE_STREAK_W * (0.6f + 0.6f * grow), GLARE_STREAK_H * (1.0f + grow), whiten(streak, 0.5f), GLARE_STREAK_A * k);
+    drawGlareStreak(r, x, y, size * GLARE_STREAK_W * 0.3f * (0.6f + 0.6f * grow), GLARE_STREAK_H * 0.8f, whiten(streak, 0.5f), GLARE_STREAK_A * 0.5f * k);
+    drawGlareStreak(r, x, y, GLARE_STREAK_H * 0.8f, size * 0.35f * (0.6f + 0.6f * grow), whiten(glow, 0.5f), GLARE_STREAK_A * 0.55f * k);   // 縦の短い筋
+    drawGlareDisc(r, x, y, size * GLARE_CORE_R * (0.8f + 0.4f * grow), whiten(glow, 0.8f), GLARE_CORE_A * k);
+
+    // ----- 少しだけグリッチ -----
+    const uint32_t step = static_cast<uint32_t>(q * GLARE_GLITCH_STEPS);   // ずれ方が変わる区切り
+    const float glowR = size * GLARE_GLOW_R * (0.7f + 0.5f * grow);
+    for(int i = 0; i < GLARE_GLITCH_BANDS; i++){
+        const uint32_t key = seed * 2654435761u + i * 97u + step * 131u;
+        if(glareHash01(key) < 0.35f) continue;                                // この区切りでは出ない帯もある
+        const float by = y + (glareHash01(key + 1u) - 0.5f) * glowR * 1.4f;   // 光の中のどの高さか
+        const float bh = 2.0f + glareHash01(key + 2u) * 5.0f;                 // 帯の太さ
+        const float shift = (glareHash01(key + 3u) - 0.5f) * 2.0f * size * GLARE_GLITCH_SHIFT;
+        const float hw = glowR * (0.5f + 0.5f * glareHash01(key + 4u));
+        drawGlareBand(r, x + shift, by - bh * 0.5f, hw, bh, (i == 0) ? whiten(glow, 0.5f) : glow, GLARE_GLITCH_A * k);
+    }
+    if(glareHash01(seed * 31u + step * 7u + 5u) > 0.5f){
+        // 横の光の筋が、上下に少しずれた所にもう 1 本（薄く短く）
+        const float off = (glareHash01(seed * 31u + step * 7u + 6u) - 0.5f) * size * 0.5f;
+        drawGlareStreak(r, x + off * 0.6f, y + off, size * GLARE_STREAK_W * 0.6f, GLARE_STREAK_H * 0.6f, whiten(streak, 0.5f), GLARE_STREAK_A * 0.45f * k);
+    }
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+}
 inline constexpr float HOLD_SQ_ALPHA  = 0.85f;   // 濃さ（破裂の四角の濃さの何倍か）
+inline constexpr float HOLD_SQ_DIR[BURST_SQ_COUNT] = {1.0f, -1.0f, 1.0f};   // 回る向き（+ = 時計回り）。隣どうしで逆
+inline constexpr float HOLD_FRAME_GROW  = 0.35f;  // 外形の枠：破裂の枠の広がり（横 ×1.8・縦 +80px）の何倍まで広げて止めるか
+inline constexpr float HOLD_FRAME_THICK = 4.0f;   // 外形の枠の太さ(px)
+inline constexpr float HOLD_FRAME_ALPHA = 0.55f;  // 外形の枠の濃さ
 
 // ===== レーンの左右の傾き（ロール） =====
 //   レーンの真ん中の縦の線（x = レーンの中心）を回転の軸にして、レーン全体を奥行きのある形で左右に傾ける。
@@ -262,11 +422,29 @@ inline double scrollAt(const GameContext& ctx, double t){
     return ctx.scrollMap ? ctx.scrollMap->at(t) : t;
 }
 
+// ノーツごとのスクロール位置
+//   個別の速さを持つノーツ（hasCustomSpeed）は B_SpeedEvent の影響を受けず、いつも自分の速さで流れる（S(t) = t）
+//   それ以外のノーツは scrollAt（B_SpeedEvent で止まる・速まる）
+//   レーンごとの B_SpeedEvent があるときは、ノーツの左端のレーン（note.lane）のスクロール位置を使う
+inline double noteScrollAt(const GameContext& ctx, const Note& note, double t){
+    if(note.hasCustomSpeed) return t;
+    if(ctx.laneScrollMaps && note.lane >= 0 && note.lane < 6) return ctx.laneScrollMaps[note.lane].at(t);
+    return scrollAt(ctx, t);
+}
+
+// ノーツの速さ：個別の速さ（hasCustomSpeed）> そのレーンの速さ（レーンごとの A_SpeedEvent）> 全体の速さ
+//   幅のあるノーツは、左端のレーン（note.lane）の速さで流れる
+inline double noteSpeedOf(const GameContext& ctx, const Note& note, double currentNoteSpeed){
+    if(note.hasCustomSpeed) return note.customSpeed;
+    if(ctx.laneNoteSpeeds && note.lane >= 0 && note.lane < 6) return ctx.laneNoteSpeeds[note.lane];
+    return currentNoteSpeed;
+}
+
 // ノーツの中心の y 座標を求める（ノーツ本体の描画と補助線で共通に使う）
 inline int computeNoteY(const GameContext& ctx, const Note& note, double currentNoteSpeed){
     const double t = ctx.musicTimeExact + ctx.visualOffsetMs;   // 表示用の時刻（判定には使わない）
-    double effectiveSpeed = note.hasCustomSpeed ? note.customSpeed : currentNoteSpeed;
-    return ctx.judgeY - static_cast<int>((scrollAt(ctx, static_cast<double>(note.targetTime)) - scrollAt(ctx, t)) * effectiveSpeed);
+    const double effectiveSpeed = noteSpeedOf(ctx, note, currentNoteSpeed);
+    return ctx.judgeY - static_cast<int>((noteScrollAt(ctx, note, static_cast<double>(note.targetTime)) - noteScrollAt(ctx, note, t)) * effectiveSpeed);
 }
 
 // 太さのある線を描く（2点を結ぶ細長い四角形を三角形2枚で描く）
@@ -330,6 +508,43 @@ inline void drawRotatedSquareFilled(SDL_Renderer* r, float cx, float cy, float s
     tiltApply(v, 4);   // レーンを傾けているときは、4つの角を傾けた位置に変換する（傾けていなければ何もしない）
     int idx[6] = {0, 1, 2, 0, 2, 3};
     SDL_RenderGeometry(r, nullptr, v, 4, idx, 6);
+}
+
+// ===== 小節線 =====
+//   小節の頭の時刻に、6 レーン全部をまたぐ細い横線を描く（ノーツより奥。判定ラインまで来たら消える）
+//   位置はノーツと同じ計算（スクロール位置 S の差 × 今の速さ。B_SpeedEvent で止まる・速まるのにも合わせる）
+//   色はレーンの枠と同じホログラムの色（HOLO_FRONT_COLOR）を、うすく。レーンを傾けているときは一緒に傾ける
+inline constexpr Uint8 MEASURE_LINE_ALPHA = 80;     // 濃さ
+inline constexpr float MEASURE_LINE_THICK = 2.0f;   // 太さ(px、判定ラインでの太さ)
+inline constexpr double MEASURE_LINE_AHEAD_MS = 20000.0;   // これより先の時刻の小節線は調べない（画面の外なので）
+
+inline void drawMeasureLines(GameContext& ctx, double currentNoteSpeed, int laneX[6], float thickScaleAt0){
+    if(!ctx.measureLines || ctx.measureLines->empty()) return;
+    const double visualTime = ctx.musicTimeExact + ctx.visualOffsetMs;
+    const double visualScroll = scrollAt(ctx, visualTime);
+    const float left = static_cast<float>(laneX[0]);
+    const float width = static_cast<float>(ctx.laneWidth * 6);
+    const SDL_Color c = {HOLO_FRONT_COLOR.r, HOLO_FRONT_COLOR.g, HOLO_FRONT_COLOR.b, MEASURE_LINE_ALPHA};
+    const float th = MEASURE_LINE_THICK * thickScaleAt0;
+    const std::vector<int32_t>& lines = *ctx.measureLines;
+    // まだ判定ラインに来ていない小節線から（時刻の順に並んでいるので、二分探索で始まりを探す）
+    auto it = std::lower_bound(lines.begin(), lines.end(), static_cast<int32_t>(std::floor(visualTime)));
+    SDL_SetRenderDrawBlendMode(ctx.renderer, SDL_BLENDMODE_BLEND);
+    for(; it != lines.end(); ++it){
+        const double t = static_cast<double>(*it);
+        if(t - visualTime > MEASURE_LINE_AHEAD_MS) break;
+        const float y = static_cast<float>(ctx.judgeY - (scrollAt(ctx, t) - visualScroll) * currentNoteSpeed);
+        if(y > ctx.judgeY) continue;            // 判定ラインを過ぎた（B_SpeedEvent で戻るときなど）
+        if(y < -50.0f && !g_tiltProj) continue;  // 画面の上の外（傾けているときは奥まで描く）
+        if(g_tiltProj){
+            tiltRect(ctx.renderer, left, y - th * 0.5f, width, th, c, nullptr, 1);
+        }
+        else{
+            SDL_SetRenderDrawColor(ctx.renderer, c.r, c.g, c.b, c.a);
+            const SDL_FRect r = {left, y - th * 0.5f, width, th};
+            SDL_RenderFillRectF(ctx.renderer, &r);
+        }
+    }
 }
 
 // 同じ時刻・別レーンのノーツどうしを線でつなぐ
@@ -561,6 +776,26 @@ inline void drawCube(SDL_Renderer* r, float cx, float cy, float size, float ax, 
     }
 }
 
+// ===== 中に光る小さな立方体が入った Cube（Cube のマーク・真ん中の立方体）=====
+//   外はガラスのような立方体（辺が淡く光り、面が少しだけ映り込む）、中は完全に塗りつぶして光る立方体（GemRender.h）
+//   中は外の CUBE_CORE_SCALE 倍で、外と逆向きに回す（角度の符号を逆にする）。外の奥の面 → 中 → 外の手前の面の順に描く
+inline constexpr float CUBE_CORE_SCALE = 0.5f;   // 中の立方体の大きさ（外の何倍か）
+inline constexpr float CUBE_CORE_ALPHA = 1.0f;   // 中の立方体の濃さ
+
+inline void drawCubeWithCore(SDL_Renderer* r, float cx, float cy, float size,
+                             float ax, float ay, float az, float iax, float iay, float iaz,
+                             float alpha, SDL_Color edge = GEM_CUBE_COLOR, float faceMul = 1.0f){
+    const float s = size * 0.5f;   // 立方体の頂点は (±1, ±1, ±1)
+    drawGemGlass(r, gemCube(), cx, cy, s, ax, ay, az, alpha, edge, faceMul, [&](bool bleed){
+        drawGemCore(r, gemCube(), cx, cy, s * CUBE_CORE_SCALE, iax, iay, iaz, alpha * CUBE_CORE_ALPHA, GEM_CUBE_COLOR, bleed);
+    });
+}
+
+// Cube のマーク（単位・HUD・ウィンドウの数の右）：t で回る（外は今までと同じ回り方、中は逆向き）
+inline void drawCubeMark(SDL_Renderer* r, float cx, float cy, float size, float t, float alpha = 1.0f){
+    drawCubeWithCore(r, cx, cy, size, 0.5f + t * 0.4f, t, 0.3f, 0.5f - t * 0.4f, -t, 0.3f, alpha);
+}
+
 // =====================================================================
 //  立方体のテレポート（落ちている途中で止まって、光の柱になって消える）
 //
@@ -641,8 +876,7 @@ inline void drawCubeHud(GameContext& ctx, double visualTime){
 
     // アイコン（g_tiltProj はここでは nullptr なので、そのまま画面に描かれる）
     const float t = static_cast<float>(SDL_GetTicks()) * 0.0012f;
-    drawCube(ctx.renderer, static_cast<float>(CUBE_HUD_X), static_cast<float>(CUBE_HUD_Y), CUBE_HUD_ICON,
-             0.5f + t * 0.4f, t, 0.3f, SDL_Color{60, 70, 95, 255}, 1.0f, 1.0f, 1.0f, HOLO_FRONT_COLOR, 2.0f);
+    drawCubeMark(ctx.renderer, static_cast<float>(CUBE_HUD_X), static_cast<float>(CUBE_HUD_Y), CUBE_HUD_ICON, t);
 
     int x = CUBE_HUD_X + static_cast<int>(CUBE_HUD_ICON * 0.5f) + 16;
     if(h.label){
@@ -753,14 +987,162 @@ inline void drawLaneEdgeVisualizer(SDL_Renderer* r, const SpectrumVisualizer& vi
     batch.flush(r);
 }
 
+// =====================================================================
+//  レーンの左右の端のビジュアライザー：レーンを傾けているとき（立てた形）
+//
+//  ■ 形
+//    傾けていないとき（平面）は、上の drawLaneEdgeVisualizer と同じ（レーンの外へ横に伸びる。いつも通り）。
+//    傾けているときは、線をレーンの面に「垂直」に立てる（レーンの左右の端から、面に垂直な向きへ伸びる壁のように）。
+//    傾きが小さい所（0〜EDGE_VIS_STAND_DEG 度）では、横向きから垂直へだんだん起こす（平面のときと切り替わりが飛ばない）
+//
+//  ■ 位置の計算（Play/TiltProjection.h の map と同じ式に、面からの高さ h を足したもの）
+//    判定ラインからの高さ d、真ん中からの横のずれ X、面からの高さ h の点は
+//      上への量 U = d·cosθ + h·sinθ、奥への量 Z = d·sinθ − h·cosθ、s = C ÷ (C + Z)
+//      画面の x = cx + X·s·zoom、画面の y = pivot − U·s·zoom
+//    傾ける変換（g_tiltProj）の値をそのまま使うので、レーンとぴったり同じ所に立つ。点は自分で変換するので、
+//    RoundedRectBatch（自分で g_tiltProj をかける）は使わず、SDL_RenderGeometry で直接描く
+// =====================================================================
+inline constexpr float EDGE_VIS_STAND_DEG = 20.0f;   // この角度で、線が面に垂直に立ちきる
+
+inline void drawLaneEdgeVisualizerStand(SDL_Renderer* r, const SpectrumVisualizer& vis, const TiltProjection& P,
+                                        float laneLeft, float laneRight, float topY, float bottomY, float holo3D, double tiltDeg){
+    if(!vis.attached || bottomY - topY < 10.0f) return;
+    constexpr int N = SpectrumVisualizer::BAR_COUNT;
+    const HoloFx holo = holoNow();
+    const double C = P.cameraDist, cosT = P.cosT, sinT = P.sinT, zoom = P.zoom, cx = P.cx;
+    // 起こす割合（0 = 面の上で横向き、1 = 面に垂直）
+    const double wRaw = std::clamp(tiltDeg / EDGE_VIS_STAND_DEG, 0.0, 1.0);
+    const double w = wRaw * wRaw * (3.0 - 2.0 * wRaw);
+    const double side = 1.0 - w, up = w;   // 横向きの量・垂直の量（線の長さ len に掛ける）
+
+    // 描く側の y → 判定ラインからの高さ d（map と同じ）
+    auto dOf = [&](double y){ return std::max(P.pivot - (y - P.extra), P.dMin); };
+    // (X, d, h) → 画面（この式で求めるのは「付け根からの伸び」だけ。下の bar を参照）
+    auto proj = [&](double X, double d, double h, float& sx, float& sy, double& sc){
+        const double U = d * cosT + h * sinT;
+        const double Z = std::max(d * sinT - h * cosT, -0.7 * C);
+        sc = C / (C + Z) * zoom;
+        sx = static_cast<float>(cx + X * sc);
+        sy = static_cast<float>(P.pivot - U * sc);
+    };
+    // 面の上の点（描く側の座標 x, y）→ 画面：レーンを描くのとまったく同じ変換（P.map）
+    auto onPlane = [&](double x, double y, float& sx, float& sy, double& sc){
+        float s, a;
+        P.map(static_cast<float>(x), static_cast<float>(y), sx, sy, s, a);
+        sc = s;
+    };
+
+    static std::vector<SDL_Vertex> verts;
+    static std::vector<int> idx;
+    verts.clear();
+    idx.clear();
+    // 1 本の線：付け根（描く側の座標 x0, y）から、横に sx·len·side、上に len·up 伸ばした、太さ thickY（縦の向き）の四角
+    auto bar = [&](double x0, double sx, double y, double thickY, double len, double xShift, SDL_Color c){
+        const double X0 = x0 - cx;
+        if(c.a == 0 || len <= 0.0) return;
+        const double X1 = X0 + sx * len * side;
+        const double h1 = len * up;
+        // 付け根（面の上）はレーンと同じ変換 P.map で置く（レーンの端にぴったり合う）。
+        // 先は「上の式で求めた、付け根から先までの画面の上の伸び」を、付け根の大きさの比で直して足す
+        //   （P.map と上の式で、ずらし・大きさの付け方が少し違っても、付け根からの伸びの向きと長さは合う）
+        float px[4], py[4];
+        auto corner = [&](int iBase, int iTip, double yy){
+            const double dd = dOf(yy);
+            float bx, by, mx0, my0, mx1, my1;
+            double sMap, s0, s1;
+            onPlane(x0 + xShift, yy, bx, by, sMap);
+            proj(X0 + xShift, dd, 0.0, mx0, my0, s0);
+            proj(X1 + xShift, dd, h1, mx1, my1, s1);
+            const double k = (s0 > 1e-6) ? sMap / s0 : 1.0;
+            px[iBase] = bx;
+            py[iBase] = by;
+            px[iTip]  = static_cast<float>(bx + (mx1 - mx0) * k);
+            py[iTip]  = static_cast<float>(by + (my1 - my0) * k);
+            (void)s1;
+        };
+        corner(0, 3, y + thickY * 0.5);
+        corner(1, 2, y - thickY * 0.5);
+        const int b = static_cast<int>(verts.size());
+        for(int k = 0; k < 4; k++) verts.push_back({{px[k], py[k]}, c, {0, 0}});
+        idx.insert(idx.end(), {b, b + 1, b + 2, b, b + 2, b + 3});
+    };
+
+    const double step  = (static_cast<double>(bottomY) - topY) / N;   // 1 本ぶんの間隔（描く側の縦。低音が下）
+    const double thick = std::max(1.5, step * EDGE_VIS_FILL);
+    const double depth = (HOLO_DEPTH_FLAT_PX + HOLO_DEPTH_TILT_PX * std::clamp(holo3D, 0.0f, 1.0f)) * HOLO_FRAME_DEPTH_RATIO;
+    const double XL = laneLeft - EDGE_VIS_GAP, XR = laneRight + EDGE_VIS_GAP;   // 付け根（描く側の x）
+
+    for(int b = 0; b < N; b++){
+        const float level = std::clamp(vis.levels[b], 0.0f, 1.0f);
+        const double len = EDGE_VIS_MIN_LEN + level * EDGE_VIS_MAX_LEN;
+        const double y   = bottomY - step * (b + 0.5);
+        const float dim  = (b % 2 == 0) ? 1.0f : EDGE_VIS_DIM;
+        const uint32_t group = static_cast<uint32_t>(b / EDGE_VIS_GLITCH_GROUP);
+        const double shiftL = holoGlitchShift(holo, 300u + group) * EDGE_VIS_GLITCH_PX;
+        const double shiftR = holoGlitchShift(holo, 400u + group) * EDGE_VIS_GLITCH_PX;
+
+        // 奥の層（遠い方から）：少し奥（d の向き）へずらして、青く薄く → 光の線に厚みが出る
+        for(int k = 2; k >= 1; k--){
+            const double lift = depth * (k / 2.0);
+            SDL_Color bc = HOLO_BACK_COLOR;
+            bc.a = static_cast<Uint8>(EDGE_VIS_BACK_ALPHA * holo.flicker * dim);
+            bar(XL, -1.0, y - lift, thick, len, shiftL, bc);
+            bar(XR, +1.0, y - lift, thick, len, shiftR, bc);
+        }
+        // 色ずれ（グリッチ中だけ）
+        if(holo.glitch){
+            const double dd = HOLO_FRAME_RGB_PX;
+            const SDL_Color red  = {255, 40, 60, HOLO_FRAME_RGB_ALPHA};
+            const SDL_Color blue = {40, 200, 255, HOLO_FRAME_RGB_ALPHA};
+            bar(XL, -1.0, y, thick, len, shiftL - dd, red);  bar(XL, -1.0, y, thick, len, shiftL + dd, blue);
+            bar(XR, +1.0, y, thick, len, shiftR - dd, red);  bar(XR, +1.0, y, thick, len, shiftR + dd, blue);
+        }
+        // 一番手前
+        SDL_Color fc = HOLO_FRONT_COLOR;
+        fc.a = static_cast<Uint8>(EDGE_VIS_FRONT_ALPHA * holo.flicker * dim);
+        bar(XL, -1.0, y, thick, len, shiftL, fc);
+        bar(XR, +1.0, y, thick, len, shiftR, fc);
+    }
+    if(idx.empty()) return;
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+    SDL_RenderGeometry(r, nullptr, verts.data(), static_cast<int>(verts.size()), idx.data(), static_cast<int>(idx.size()));
+}
+
 inline void renderGamePlayScreen(GameContext& ctx, Tex& tex, Sq& sq, double currentNoteSpeed, int laneX[6], bool present = true, JudgeBoxFx* boxFx = nullptr){
     // 背景：プレイ画面はジャケットのぼかし（PlayBackground）、それ以外（ノーツの詳細設定など）は今まで通り
     if(ctx.background) ctx.background->draw(ctx.renderer);
     else GradientBackground(ctx.renderer, SCREEN_W, SCREEN_H, ctx.musicTime);
 
-    // ビジュアライザーは画面の左右の端に出るもので、レーンとは重ならない。
-    // レーンと一緒に傾けないよう、傾ける範囲（↓の begin〜end）より前に、画面へそのまま描く
-    if(ctx.visualizer) ctx.visualizer->render(ctx.renderer);
+    // 背景を流れる点と線の地形（Play/CyberTerrain.h）。背景の色の上に、光る線として足す
+    //   レーンと同じ角度（laneTiltDeg）・同じ判定ラインで傾けて描く。いつも同じ速さで流れる（曲の時刻で進めるので、ポーズ中は止まる）
+    //   （画面の左右の端のビジュアライザーは、この地形と重なるので描かない）
+    if(ctx.terrain){
+        ctx.terrain->update(ctx.musicTimeExact);
+        const double tDeg   = (ctx.terrainTiltDeg >= 0.0) ? ctx.terrainTiltDeg : (ctx.laneTilt ? ctx.laneTiltDeg : 0.0);
+        const double tPivot = (ctx.terrainPivotY >= 0.0) ? ctx.terrainPivotY : static_cast<double>(ctx.judgeY);
+        // レーンと重なる所は、レーンが開いている分だけ描かない（レーンが前）
+        //   レーンが閉じている間（始まりにレーンが出てくる前・終わりに消えたあと）は、真ん中の地形も見える。
+        //   開いていく途中（laneIntro が 0 → 1）は、開いた分だけ真ん中の地形が消えていく
+        const double laneOpen = std::clamp(ctx.laneIntro, 0.0, 1.0);
+        ctx.terrain->setLaneHide(static_cast<float>(std::min(ctx.terrainLaneHide, laneOpen)));
+        //   消すのは開いている（黒い背景のある）レーンの所だけ。閉じているレーンの所では地形が見える
+        ctx.terrain->setLaneMask(ctx.laneActive, static_cast<float>(laneX[0]), static_cast<float>(ctx.laneWidth));
+        ctx.terrain->draw(ctx.renderer, tDeg, tPivot, ctx.terrainLift);
+
+        // 地形の世界の Cube：ずっと奥の地平線の向こうにある（地平線が見えていれば、プレイ中も小さく見える）。
+        //   曲の終わりの演出では、PlayScene が距離（stageCubeD）を縮めて近づく。レーンより奥に描く
+        float cx, cy, cs;
+        const double cubeD = (ctx.stageCubeD > 0.0) ? ctx.stageCubeD : outrostage::CUBE_FAR_D;
+        if(outrostage::cubeOnScreen(tDeg, tPivot, ctx.terrainLift, cubeD, cx, cy, cs)){
+            drawCubeMark(ctx.renderer, cx, cy, cs, static_cast<float>(ctx.musicTimeExact * 0.0012), 1.0f);
+        }
+    }
+
+    // 曲の終わりの演出でレーンが消えきったあと：レーン（とその上に描く物）は何も描かない
+    if(ctx.hideLanes){
+        if(present) SDL_RenderPresent(ctx.renderer);
+        return;
+    }
 
     // ===== ここから「レーンの左右の傾き」の対象 =====
     //   角度が付いているときは、レーン・ノーツ・エフェクトを透明な絵（laneLayerTex）に描き、最後に回して貼る。
@@ -817,25 +1199,38 @@ inline void renderGamePlayScreen(GameContext& ctx, Tex& tex, Sq& sq, double curr
                    ctx.laneIntro < 1.0 && !ctx.laneOutro);
     if(boxFx) drawJudgeBoxFx(ctx, laneX, *boxFx, judgeHeadH);
 
-    // レーンの左右の端のビジュアライザー（レーンと一緒に傾ける）
-    //   縦の範囲は「画面に見えている上の端 〜 下の端」。画面の y は、上下に余分に描いているときは rollMargin だけ下にずれている
+    // 画面に見えている縦の範囲（描く側の座標。レーンの端のビジュアライザーに使う）
+    //   画面の y は、上下に余分に描いているときは rollMargin だけ下にずれている
+    double visTop    = static_cast<double>(rollMargin);
+    double visBottom = static_cast<double>(rollMargin + SCREEN_H);
+    if(tilted){
+        const double len = static_cast<double>(ctx.laneTilt->textureLength());
+        const double top = g_tiltProj->unmapY(visTop);
+        //   地平線より上（どこまで描いても画面の上の端に届かない）ときは計算が裏返るので、レーンの一番奥にする
+        visTop    = (top < ctx.judgeY) ? std::clamp(top, 0.0, len) : 0.0;
+        visBottom = std::clamp(g_tiltProj->unmapY(visBottom), 0.0, len);
+    }
+    const float laneLeftX  = static_cast<float>(laneX[0]);
+    const float laneRightX = static_cast<float>(laneX[0] + ctx.laneWidth * 6);
+
+    // レーンの左右の端のビジュアライザー
+    //   平面（傾けていない）：今まで通り、レーンの外へ横に伸びる
+    //   傾けている：レーンの面に垂直に立てる（drawLaneEdgeVisualizerStand）
     if(ctx.visualizer){
-        double visTop    = static_cast<double>(rollMargin);
-        double visBottom = static_cast<double>(rollMargin + SCREEN_H);
-        if(tilted){
-            const double len = static_cast<double>(ctx.laneTilt->textureLength());
-            const double top = g_tiltProj->unmapY(visTop);
-            //   地平線より上（どこまで描いても画面の上の端に届かない）ときは計算が裏返るので、レーンの一番奥にする
-            visTop    = (top < ctx.judgeY) ? std::clamp(top, 0.0, len) : 0.0;
-            visBottom = std::clamp(g_tiltProj->unmapY(visBottom), 0.0, len);
+        if(tilted && g_tiltProj){
+            drawLaneEdgeVisualizerStand(ctx.renderer, *ctx.visualizer, *g_tiltProj, laneLeftX, laneRightX,
+                                        static_cast<float>(visTop), static_cast<float>(visBottom), holo3D, ctx.laneTiltDeg);
         }
-        const float laneLeft  = static_cast<float>(laneX[0]);
-        const float laneRight = static_cast<float>(laneX[0] + ctx.laneWidth * 6);
-        drawLaneEdgeVisualizer(ctx.renderer, *ctx.visualizer, laneLeft, laneRight,
-                               static_cast<float>(visTop), static_cast<float>(visBottom), holo3D);
+        else{
+            drawLaneEdgeVisualizer(ctx.renderer, *ctx.visualizer, laneLeftX, laneRightX,
+                                   static_cast<float>(visTop), static_cast<float>(visBottom), holo3D);
+        }
     }
 
     SDL_SetRenderDrawBlendMode(ctx.renderer, SDL_BLENDMODE_BLEND);
+
+    // 小節線（ノーツ・同時押しの線より奥）
+    drawMeasureLines(ctx, currentNoteSpeed, laneX, judgeScaleY);
 
     std::vector<char> isSync;
     drawSyncLines(ctx, currentNoteSpeed, laneX, isSync);
@@ -875,7 +1270,7 @@ inline void renderGamePlayScreen(GameContext& ctx, Tex& tex, Sq& sq, double curr
 
         if(hitShown && !note.isHolding && !note.isFailed) continue;
 
-        const double effectiveSpeed = note.hasCustomSpeed ? note.customSpeed : currentNoteSpeed;
+        const double effectiveSpeed = noteSpeedOf(ctx, note, currentNoteSpeed);
         const int noteY = computeNoteY(ctx, note, currentNoteSpeed);
 
         if(noteY < -50) continue;
@@ -935,13 +1330,14 @@ inline void renderGamePlayScreen(GameContext& ctx, Tex& tex, Sq& sq, double curr
         // ② ロングノーツの帯 ＋ まわりの光 ＋ 中央の芯（ヘッドより先に足す = ヘッドの奥）
         if(isLong){
             //   位置は computeNoteY と同じく、スクロール位置 S の差で出す（B_SpeedEvent で止まる・速まるのに合わせる）
-            const double visualScroll = scrollAt(ctx, visualTime);
-            int tailY = ctx.judgeY - static_cast<int>((scrollAt(ctx, static_cast<double>(note.targetTime + note.durationMs)) - visualScroll) * effectiveSpeed);
+            //   個別の速さのロングは B_SpeedEvent の影響を受けない（noteScrollAt）
+            const double visualScroll = noteScrollAt(ctx, note, visualTime);
+            int tailY = ctx.judgeY - static_cast<int>((noteScrollAt(ctx, note, static_cast<double>(note.targetTime + note.durationMs)) - visualScroll) * effectiveSpeed);
 
             // 帯の下端：通常はヘッドの位置。失敗したら「失敗した時刻」の位置にして、判定ラインを越えて流す
             int bottomY = headY;
             if(note.isFailed){
-                bottomY = ctx.judgeY - static_cast<int>((scrollAt(ctx, static_cast<double>(note.failCutTime)) - visualScroll) * effectiveSpeed);
+                bottomY = ctx.judgeY - static_cast<int>((noteScrollAt(ctx, note, static_cast<double>(note.failCutTime)) - visualScroll) * effectiveSpeed);
             }
 
             // ホールド中、終端がヘッド（判定ライン）より下に来たら止める（帯が裏返らないように）
@@ -1043,15 +1439,23 @@ inline void renderGamePlayScreen(GameContext& ctx, Tex& tex, Sq& sq, double curr
         }
     }
 
+    // ノーツスキン：スキンを使うときは、false ノーツとノーツを透明な絵に描いてから、スキンの見た目で貼る（Play/NoteSkin.h）
+    SDL_Texture* skinPrevTarget = nullptr;
+    SDL_Texture* skinLayer = beginNoteSkin(ctx.renderer, ctx.noteSkin, skinPrevTarget);
+
     // false ノーツ（見た目だけ。判定なし）：ふつうのノーツより奥に描く（Play/FalseNotes.h）
+    //   スキンの絵に描くときは、false ノーツ自身のブラウン管の見た目（にじみ・走査線）は付けない（スキンの方で付く）
     if(ctx.falseNotes && !ctx.falseNotes->empty()){
+        //   レーンカバーを使うときは、平面描画のノーツはここでは描かず、カバーの後に描く（下の「レーンカバー」の後）
         drawFalseNotes(ctx.renderer, *ctx.falseNotes, visualTime, static_cast<float>(laneX[0]), static_cast<float>(ctx.laneWidth),
-                       static_cast<float>(ctx.judgeY), [&](double y){ return headHAt(y); });
+                       static_cast<float>(ctx.judgeY), [&](double y){ return headHAt(y); }, skinLayer == nullptr,
+                       ctx.laneCoverRatio > 0.0 ? 1 : 0);
     }
 
     // 奥のレイヤーから順に描く：ロング → ドラッグ → 単発 → レーン
     for(int i = 0; i < LAYER_COUNT; i++) layers[i].flush(ctx.renderer);
     if constexpr(useShadow) shadowBatch.flush(ctx.renderer);
+    endNoteSkin(ctx.renderer, skinLayer, skinPrevTarget);
 
     SDL_SetRenderDrawBlendMode(ctx.renderer, SDL_BLENDMODE_BLEND);
     for(const auto &fx : ctx.effects){
@@ -1069,6 +1473,32 @@ inline void renderGamePlayScreen(GameContext& ctx, Tex& tex, Sq& sq, double curr
         const float noteW    = laneSpan - NOTE_SIDE_MARGIN * 2.0f;
         const float cx       = laneLeft + laneSpan * 0.5f;
         const float cy       = static_cast<float>(ctx.judgeY);
+
+        // ⓪ まぶしい光（グレア）：叩いた瞬間だけ、判定の色の大きな光と白い芯・横に伸びる光の筋がぱっと光って、すぐ消える。
+        //   光は少しだけグリッチする（横に切った帯が左右にずれる）
+        //   今までの破裂（①〜③）の上に足す。傾けていても、画面に向いた丸い光にする（drawBurstGlare）
+        {
+            float gx = cx, gy = cy, gs = 1.0f;
+            if(g_tiltProj){
+                float a;
+                g_tiltProj->map(cx, cy, gx, gy, gs, a);
+            }
+            const SDL_Color glow  = fx.sPerfect ? JUDGE_COLOR_PERFECT
+                                  : (fx.judgeType == 1) ? kPerfectColor
+                                  : (fx.judgeType == 2) ? SDL_Color{0, 255, 255, 255} : JUDGE_COLOR_FAIR;
+            const SDL_Color streak = fx.sPerfect ? JUDGE_COLOR_GOOD : glow;
+            drawBurstGlare(ctx.renderer, gx, gy, laneSpan * gs, static_cast<float>(p), glow, streak,
+                           static_cast<uint32_t>(fx.lane * 7919 + static_cast<int>(fx.spawnTime)));
+        }
+
+        // S-PERFECT：同じ形で、色を S-PERFECT の文字と同じ（上が黄色・下が水色）にする（Play/BurstFx.h）
+        if(fx.sPerfect){
+            drawSPerfectBurst(ctx.renderer, cx, cy, laneLeft, laneSpan, noteW, NOTE_HEAD_H, p, judgeScaleY, tilt3D,
+                              [&](float x, float y, float size, float angle, float thick, SDL_Color c){
+                                  drawRotatedSquareFrame(ctx.renderer, x, y, size, angle, thick, c);
+                              });
+            continue;
+        }
 
         // 判定ごとの色
         SDL_Color c;
@@ -1154,19 +1584,55 @@ inline void renderGamePlayScreen(GameContext& ctx, Tex& tex, Sq& sq, double curr
         const float liftScale = tilt3D * judgeScaleY;
         const float sec = static_cast<float>(visualTime / 1000.0);                           // 回る角度は時刻から（一定の速さ）
 
+        // 始点の判定の色
+        const bool spHold = (ln.holdJudge == 4);
+        SDL_Color hc;
+        if(ln.holdJudge == 1)      hc = kPerfectColor;
+        else if(ln.holdJudge == 2) hc = SDL_Color{0, 255, 255, 255};
+        else if(ln.holdJudge == 3) hc = JUDGE_COLOR_FAIR;
+        else                       hc = kPerfectColor;   // S-PERFECT は下でグラデーションにする
+
+        // ① ノーツの外形の枠（破裂の ② と同じ形。少し広がって止まる。回さない）
+        {
+            const float e  = HOLD_FRAME_GROW * grow;
+            const float fw = noteW * (1.0f + e * 0.8f);
+            const float fh = (NOTE_HEAD_H + e * 80.0f) * judgeScaleY;
+            const float L = cx - fw * 0.5f, T = cy - fh * 0.5f, b = HOLD_FRAME_THICK;
+            const Uint8 fa = static_cast<Uint8>(255.0f * HOLD_FRAME_ALPHA * fadeIn);
+            if(spHold){
+                drawSPerfectRectFrame(ctx.renderer, L, T, fw, fh, b, fa);
+            }
+            else if(g_tiltProj){
+                const SDL_Color rc = {hc.r, hc.g, hc.b, fa};
+                tiltRect(ctx.renderer, L, T, fw, b, rc, nullptr, 1);
+                tiltRect(ctx.renderer, L, T + fh - b, fw, b, rc, nullptr, 1);
+                tiltRect(ctx.renderer, L, T + b, b, fh - b * 2.0f, rc, nullptr, 2);
+                tiltRect(ctx.renderer, L + fw - b, T + b, b, fh - b * 2.0f, rc, nullptr, 2);
+            }
+            else{
+                SDL_SetRenderDrawColor(ctx.renderer, hc.r, hc.g, hc.b, fa);
+                const SDL_FRect bars[4] = {{L, T, fw, b}, {L, T + fh - b, fw, b}, {L, T + b, b, fh - b * 2.0f}, {L + fw - b, T + b, b, fh - b * 2.0f}};
+                SDL_RenderFillRectsF(ctx.renderer, bars, 4);
+            }
+        }
+
+        // ② 重なった四角（ひし形）：隣どうし逆向きに回る
         if(tilt3D > 0.0f){
             const SDL_Color sh = {0, 0, 0, static_cast<Uint8>(BURST_SQ_SHADOW_A * tilt3D * fadeIn)};
-            const float dir0 = (BURST_SQ_SPIN[0] >= 0.0f) ? 1.0f : -1.0f;
-            drawRotatedSquareFrame(ctx.renderer, cx, cy, big, 0.785398f + dir0 * HOLD_SQ_SPEED[0] * sec,
+            drawRotatedSquareFrame(ctx.renderer, cx, cy, big, 0.785398f + HOLD_SQ_DIR[0] * HOLD_SQ_SPEED[0] * sec,
                                    BURST_SQ_THICK[0] + 1.0f, sh);
         }
         for(int k = BURST_SQ_COUNT - 1; k >= 0; k--){
-            const float dir   = (BURST_SQ_SPIN[k] >= 0.0f) ? 1.0f : -1.0f;
-            const float angle = 0.785398f + dir * HOLD_SQ_SPEED[k] * sec;
+            const float angle = 0.785398f + HOLD_SQ_DIR[k] * HOLD_SQ_SPEED[k] * sec;
             const float lift  = BURST_SQ_LIFT_PX[k] * liftScale;
-            const SDL_Color sc = {kPerfectColor.r, kPerfectColor.g, kPerfectColor.b,
-                                  static_cast<Uint8>(255.0f * BURST_SQ_ALPHA[k] * HOLD_SQ_ALPHA * fadeIn)};
-            drawRotatedSquareFrame(ctx.renderer, cx, cy - lift, big * BURST_SQ_SIZE[k], angle, BURST_SQ_THICK[k], sc);
+            const Uint8 sa = static_cast<Uint8>(255.0f * BURST_SQ_ALPHA[k] * HOLD_SQ_ALPHA * fadeIn);
+            if(spHold){
+                drawSPerfectSquareFrame(ctx.renderer, cx, cy - lift, big * BURST_SQ_SIZE[k], angle, BURST_SQ_THICK[k], sa);
+            }
+            else{
+                const SDL_Color sc = {hc.r, hc.g, hc.b, sa};
+                drawRotatedSquareFrame(ctx.renderer, cx, cy - lift, big * BURST_SQ_SIZE[k], angle, BURST_SQ_THICK[k], sc);
+            }
         }
     }
 
@@ -1276,6 +1742,14 @@ inline void renderGamePlayScreen(GameContext& ctx, Tex& tex, Sq& sq, double curr
         }
     }
 
+    // 平面描画の false ノーツは、レーンカバーより手前に描く（カバーで隠れると、思った通りの絵にならないため）
+    //   スキンの絵はもう閉じているので、false ノーツ自身のブラウン管の見た目で描く
+    if(ctx.laneCoverRatio > 0.0 && ctx.falseNotes && !ctx.falseNotes->empty()){
+        drawFalseNotes(ctx.renderer, *ctx.falseNotes, visualTime, static_cast<float>(laneX[0]), static_cast<float>(ctx.laneWidth),
+                       static_cast<float>(ctx.judgeY), [&](double y){ return headHAt(y); }, true, 2);
+        SDL_SetRenderDrawBlendMode(ctx.renderer, SDL_BLENDMODE_BLEND);
+    }
+
     // ===== 「レーンの傾き」の対象はここまで =====
     //   レーン・ノーツ・判定ボックス・破裂・キービームを描いた絵を、判定ラインを軸に奥へ倒して画面に貼る。
     //   この後の判定文字・コンボ・スコアは傾けない（読みやすさのため、画面にまっすぐ描く）
@@ -1355,6 +1829,13 @@ inline void renderGamePlayScreen(GameContext& ctx, Tex& tex, Sq& sq, double curr
         drawThickLine(ctx.renderer, ax, ay, bx, by, 3.0f, c);
     }
 
+    // 曲の終わりの演出中は、ここから下（Cube の数・判定の文字・コンボ・スコア）は描かない
+    if(ctx.hideHud){
+        if(ctx.tutorial) ctx.tutorial->draw(ctx.renderer, ctx.musicTime);
+        if(present) SDL_RenderPresent(ctx.renderer);
+        return;
+    }
+
     // 左上の Cube の数（傾けない）
     drawCubeHud(ctx, ctx.musicTimeExact + ctx.visualOffsetMs);
 
@@ -1410,10 +1891,13 @@ inline void renderGamePlayScreen(GameContext& ctx, Tex& tex, Sq& sq, double curr
             const double fade = JUDGE_COMBO_SLIDE_FADE + (1.0 - JUDGE_COMBO_SLIDE_FADE) * e;
 
             // 色は今までと同じ（AP 中は金、FC 中は水色、それ以外は白）で、半透明にする
+            //   S-ALL PERFECT 中（今まで全部 S-PERFECT）は、S-PERFECT の文字と同じ色（上が黄色・下が水色）
             const Uint8 alpha = static_cast<Uint8>(JUDGE_COMBO_ALPHA * fade);
             SDL_Color cc = {255, 255, 255, alpha};
             if(ctx.isAP)      cc = {255, 215, 0,   alpha};
             else if(ctx.isFC) cc = {0,   255, 255, alpha};
+            const bool sap = ctx.isAP && ctx.isSAP && *ctx.isSAP;
+            const ComboHolo holo = comboHoloNow();   // 数字と「COMBO」で、同じゆらぎ・同じグリッチ
 
             // 「COMBO」は動かさない（いつもの濃さで、決まった位置に出す）
             if(ctx.comboLabel){
@@ -1421,15 +1905,26 @@ inline void renderGamePlayScreen(GameContext& ctx, Tex& tex, Sq& sq, double curr
                 SDL_Rect ld = {SCREEN_W / 2 - ctx.comboLabelW / 2,
                                JUDGE_COMBO_Y - numberH / 2 - JUDGE_COMBO_LABEL_GAP - ctx.comboLabelH,
                                ctx.comboLabelW, ctx.comboLabelH};
-                SDL_SetTextureColorMod(ctx.comboLabel, cc.r, cc.g, cc.b);
-                SDL_SetTextureAlphaMod(ctx.comboLabel, JUDGE_COMBO_ALPHA);
-                SDL_RenderCopy(ctx.renderer, ctx.comboLabel, NULL, &ld);
+                int lw = 0, lh = 0;
+                SDL_QueryTexture(ctx.comboLabel, nullptr, nullptr, &lw, &lh);
+                drawHoloComboTex(ctx.renderer, ctx.comboLabel, lw, lh, ld, cc, sap, JUDGE_COMBO_ALPHA, holo);
             }
 
+            // 数字：DigitFont::drawCentered と同じ並べ方で、1 文字ずつホログラムにして貼る
             char cs[16];
             snprintf(cs, sizeof(cs), "%d", combo);
-            ctx.digitFont->drawCentered(ctx.renderer, cs, false, SCREEN_W / 2, JUDGE_COMBO_Y + slideY,
-                                        JUDGE_COMBO_SCALE, cc);
+            const DigitFont& df = *ctx.digitFont;
+            int totalW = 0;
+            for(const char* q = cs; *q; ++q) totalW += df.digitW[*q - '0'];
+            double x = SCREEN_W / 2 - (totalW * JUDGE_COMBO_SCALE) / 2.0;
+            const int h = static_cast<int>(df.digitH * JUDGE_COMBO_SCALE + 0.5);
+            const int y = JUDGE_COMBO_Y + slideY - h / 2;
+            for(const char* q = cs; *q; ++q){
+                const int d = *q - '0';
+                const SDL_Rect dst = {static_cast<int>(x), y, static_cast<int>(df.digitW[d] * JUDGE_COMBO_SCALE + 0.5), h};
+                drawHoloComboTex(ctx.renderer, df.digit[d], df.digitW[d], df.digitH, dst, cc, sap, alpha, holo);
+                x += df.digitW[d] * JUDGE_COMBO_SCALE;
+            }
         }
     }
 

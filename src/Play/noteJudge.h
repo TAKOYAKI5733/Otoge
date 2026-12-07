@@ -52,6 +52,11 @@ inline void markLongFailed(Note& note, int32_t cutTime){
 // 判定文字と一緒に出す「ズレ」を記録する
 //   pressTime = 押した瞬間の曲の時刻（PreciseInput があればその時刻、なければフレームの時刻）
 //   ほかのファイル（Autoplay.h など）から4つの引数で呼んだときは、今まで通りフレームの時刻を使う
+// S-ALL PERFECT を終わりにする（S-PERFECT ではない判定が出たとき。ALL PERFECT が終わるときも一緒に）
+inline void loseSAP(GameContext& ctx){
+    if(ctx.isSAP) *ctx.isSAP = false;
+}
+
 inline void recordTiming(JudgeEffect& je, const GameContext& ctx, const Note& note, int judgeType, int32_t pressTime = NO_PRESS_TIME){
     if(pressTime == NO_PRESS_TIME) pressTime = ctx.musicTime;
     je.hasTiming = true;
@@ -67,6 +72,147 @@ inline void playHitSound(const GameContext& ctx, const Note& note){
         se = ctx.tap_sound_c;
     }
     if(se) Mix_PlayChannel(-1, se, 0);
+}
+
+// =====================================================================
+//  位置が決まっているノーツ音を、曲の音に合わせて鳴らす
+//
+//  ■ どの音か：全部のノーツの音
+//    ・ドラッグ（ドラッグロングの始点も）・つながったロングの始点・ロングの終点
+//    ・ふつうのノーツ・ロングの始点・レーンノーツ（叩いたときの音）も、押した瞬間ではなく「ノーツの時刻」に鳴らす
+//      （曲のリズムとぴったり合う。その代わり、早く・遅く叩いても音の時刻は変わらない。ずれは判定の文字と ±ms で見る）
+//    ・同じ時刻の音は 1 回だけ（同時押しで音が重なって大きくならないように）
+//
+//  ■ なぜずれていたか
+//    判定の時計 musicTime は「曲の時刻 − 音声オフセット」。位置が決まっている音は、判定の時計がノーツの時刻に
+//    来たときに鳴らしていたので、曲の音より「音声オフセット」の分だけずれて聞こえていた
+//    （+60ms なら 60ms 遅れ、−60ms なら 60ms 早く）
+//
+//  ■ 直し方：音の時計 soundClock = 判定の時計 + 音声オフセット（＝曲の音と同じ時計）で、ノーツの時刻に鳴らす
+//    ・オフセットがマイナス（音の時計の方が遅い）：判定が出た時点では、まだ鳴らす時刻になっていない
+//      → 予約しておき（g_fixedSoundQueue）、音の時計がノーツの時刻に来たら鳴らす
+//    ・オフセットがプラス（音の時計の方が早い）：判定が出るより前に、鳴らす時刻が来る
+//      → その時点で「取れそうか」を見て、取れそうなら先に鳴らす（predictFixedSounds）
+//          ドラッグ：もう押して取れる状態（dragArmed）になっている
+//          ロングの終点：まだ押し続けている（終点の 200ms 前からは離しても成功なので、ほぼ外れない）
+//          ふつうのノーツ・ロングの始点：押すかどうかは先には分からないので、ノーツの時刻に鳴らす
+//            （TAP_SOUND_PREDICT が true のとき。叩けなかったノーツでも音は鳴る。false なら判定が出た時に鳴らす）
+//          オートプレイ：必ず取れる
+//        先に鳴らしていないもの（取れる状態になるのが遅かったなど）は、判定が出た時に鳴らす（今までと同じ）
+//    ・どの音も 1 回だけ（Note の seHeadDone・seEndDone）
+// =====================================================================
+// オフセットがプラスのとき、ふつうのノーツの音をノーツの時刻に先に鳴らすか（false：叩いて判定が出た時に鳴らす＝少し遅れる）
+inline constexpr bool TAP_SOUND_PREDICT = true;
+
+struct FixedSoundQueue{
+    struct Item{ double at; Mix_Chunk* se; };
+    std::vector<Item> items;
+    const void* notesId = nullptr;   // どのプレイの予約か（リトライなどで作り直す）
+    double lastClock = -1e18;
+    double lastAt = -1e18;           // 最後に鳴らした（予約した）音の時刻（同じ時刻の音は 1 回だけ）
+};
+inline FixedSoundQueue& fixedSoundQueue(){
+    static FixedSoundQueue q;
+    return q;
+}
+
+// 音の時計（曲の音と同じ時計）
+//   musicTimeExact を入れていない画面（ノーツの詳細設定のプレビューなど）でも止まらないよう、musicTime と大きい方を使う
+inline double soundClock(const GameContext& ctx){
+    return std::max(ctx.musicTimeExact, static_cast<double>(ctx.musicTime)) + ctx.soundAlignMs;
+}
+
+// そのノーツの音（シアンのノーツは別の音）
+inline Mix_Chunk* hitSoundOf(const GameContext& ctx, const Note& note){
+    if((note.type == NoteType::Normal_c || note.isCyan) && ctx.tap_sound_c) return ctx.tap_sound_c;
+    return ctx.tap_sound;
+}
+
+// 位置が決まっているノーツ音を鳴らす（end = ロングの終点）。もう鳴らしていれば何もしない
+//   音の時計がノーツの時刻を過ぎていれば今すぐ、まだなら予約する
+inline void playFixedSound(const GameContext& ctx, Note& note, bool end, Mix_Chunk* se){
+    bool& done = end ? note.seEndDone : note.seHeadDone;
+    if(done) return;
+    done = true;
+    if(!se) return;   // ノーツ音「なし」
+    const double at = static_cast<double>(note.targetTime) + (end ? note.durationMs : 0);
+    FixedSoundQueue& q = fixedSoundQueue();
+    if(std::fabs(at - q.lastAt) < 0.5) return;   // 同じ時刻の音はもう鳴らした（予約した）
+    q.lastAt = at;
+    if(soundClock(ctx) >= at) Mix_PlayChannel(-1, se, 0);
+    else q.items.push_back({at, se});
+}
+
+// ノーツの始点の音（叩いたとき）：ほかの音と同じく、ノーツの時刻に合わせて鳴らす
+//   先に鳴らしていたら（seHeadDone）、二重には鳴らさない
+inline void playHeadSound(const GameContext& ctx, Note& note){
+    playFixedSound(ctx, note, false, hitSoundOf(ctx, note));
+}
+
+// note（まだ取っていないロングの始点）が、つながったロングとして押しっぱなしで取れそうか
+//   前のロング（同じレーンにかかっていて、終点がこの始点の LONG_CHAIN_GAP_MS 以内）を押していて、今そのレーンを押している
+inline bool chainLikely(const GameContext& ctx, const Note& note){
+    if(note.type != NoteType::Long || note.isDragLong() || note.isHit || !isAreaHeld(ctx, note)) return false;
+    for(const Note& prev : ctx.notes){
+        if(&prev == &note || prev.type != NoteType::Long) continue;
+        const int a0 = prev.lane, a1 = prev.lane + prev.widthLanes - 1;
+        const int b0 = note.lane, b1 = note.lane + note.widthLanes - 1;
+        if(a1 < b0 || b1 < a0) continue;
+        if(std::abs(note.targetTime - (prev.targetTime + prev.durationMs)) > LONG_CHAIN_GAP_MS) continue;
+        if(prev.isHolding || (prev.isHit && !prev.isFailed && prev.endHeld)) return true;
+    }
+    return false;
+}
+
+// 毎フレーム、判定より前に呼ぶ：予約した音を鳴らす・オフセットがプラスのときに先に鳴らす
+inline void updateFixedSounds(GameContext& ctx){
+    FixedSoundQueue& q = fixedSoundQueue();
+    const double now = soundClock(ctx);
+    // 新しいプレイ（リトライ含む）・時計が大きく戻った：予約を捨てる
+    if(q.notesId != static_cast<const void*>(&ctx.notes) || now < q.lastClock - 500.0){
+        q.items.clear();
+        q.notesId = &ctx.notes;
+        q.lastAt = -1e18;
+    }
+    q.lastClock = now;
+
+    // ① 予約した音（オフセットがマイナスのとき）
+    for(size_t k = 0; k < q.items.size();){
+        if(now >= q.items[k].at){
+            Mix_PlayChannel(-1, q.items[k].se, 0);
+            q.items.erase(q.items.begin() + static_cast<std::ptrdiff_t>(k));
+        }
+        else{
+            k++;
+        }
+    }
+
+    // ② 判定より先に鳴らす（音の時計がノーツの時刻に来たのに、まだ判定が出ていないもの。主にオフセットがプラスのとき）
+    for(Note& note : ctx.notes){
+        if(note.lane < 0) continue;
+        if(note.targetTime > now) break;   // ノーツは時刻の順に並んでいる。これより先は、まだ鳴らす時刻ではない
+
+        // 始点
+        if(!note.seHeadDone && !note.isHit){
+            const bool drag = (note.type == NoteType::Drag || note.isDragLong());
+            if(ctx.isAutoplay){
+                playFixedSound(ctx, note, false, hitSoundOf(ctx, note));   // オートプレイは必ず取れる
+            }
+            else if(drag){
+                if(note.dragArmed) playFixedSound(ctx, note, false, ctx.tap_sound);   // もう押していて取れる
+            }
+            else if(TAP_SOUND_PREDICT || chainLikely(ctx, note)){
+                playFixedSound(ctx, note, false, hitSoundOf(ctx, note));   // ふつうのノーツ・ロングの始点：ノーツの時刻に
+            }
+        }
+
+        // ロングの終点
+        if(note.type == NoteType::Long && note.isHolding && !note.seEndDone &&
+           now >= static_cast<double>(note.targetTime) + note.durationMs &&
+           (isAreaHeld(ctx, note) || note.releaseGrace)){
+            playFixedSound(ctx, note, true, ctx.tap_sound);
+        }
+    }
 }
 
 inline void toggleLaneActive(GameContext& ctx, const Note& note){
@@ -195,6 +341,7 @@ inline void NoteJudge(GameContext& ctx, Tex& tex, Sq& sq){
 
     updateLaneHolds(ctx);
     LaneHoldTracker& holds = laneHoldTracker();
+    updateFixedSounds(ctx);   // 位置が決まっているノーツ音：予約した音を鳴らす・オフセットがプラスなら先に鳴らす
 
     for(int i = 0; i < 6; i++){
             // 押した瞬間と、その時刻
@@ -242,8 +389,8 @@ inline void NoteJudge(GameContext& ctx, Tex& tex, Sq& sq){
                     }
                 }
 
-                for(auto& note : ctx.notes){
-                    if(&note != target) continue;
+                // 1 つのノーツを、この押下で判定する（stacked：重なっているノーツとして一緒に取るもの。打鍵音は 1 回だけ鳴らす）
+                auto hitOne = [&](Note& note, bool stacked){
 
                     int startLane = note.lane;
                     int endLane   = note.lane + note.widthLanes - 1;
@@ -252,7 +399,7 @@ inline void NoteJudge(GameContext& ctx, Tex& tex, Sq& sq){
                     if(isAreaPressed){
                         int timeDiff = std::abs(static_cast<int>(tPress - note.targetTime));   // 押した瞬間の時刻で比べる
 
-                        if(timeDiff > 300) continue;
+                        if(timeDiff > 300) return;
 
                         Effect newEffect;
                         newEffect.lane = note.lane;
@@ -267,16 +414,19 @@ inline void NoteJudge(GameContext& ctx, Tex& tex, Sq& sq){
                             newEffect.lane = note.lane;
                             newEffect.widthLanes = note.widthLanes;
                             newEffect.judgeType = 1;
+                            newEffect.sPerfect = sp;
                             ctx.effects.push_back(newEffect);
                             spawnNoteCubes(ctx, note);
                             ctx.scoreTracker.registerJudge(sp ? "S_PERFECT" : "PERFECT");
+                            if(!sp) loseSAP(ctx);   // S-PERFECT ではない PERFECT：S-ALL PERFECT は終わり
                             ctx.scorePop.startTime = ctx.musicTime;
                             ctx.comboPop.startTime = ctx.musicTime;
 
-                            playHitSound(ctx, note);
+                            if(!stacked) playHeadSound(ctx, note);   // オートプレイのときは曲の音に合わせる（playFixedSound）
 
                             if(note.type == NoteType::Long){
                                 note.isHolding = true;
+                                note.holdJudge = sp ? 4 : 1;   // 押している間の判定の文字・エフェクトの色
                                 note.lastTickTime = ctx.musicTime;
                             }
 
@@ -293,15 +443,16 @@ inline void NoteJudge(GameContext& ctx, Tex& tex, Sq& sq){
                             ctx.effects.push_back(newEffect);
                             spawnNoteCubes(ctx, note);
 
-                            ctx.isAP = false;
+                            ctx.isAP = false; loseSAP(ctx);
                             ctx.scoreTracker.registerJudge("GOOD");
                             ctx.scorePop.startTime = ctx.musicTime;
                             ctx.comboPop.startTime = ctx.musicTime;
 
-                            playHitSound(ctx, note);
+                            if(!stacked) playHeadSound(ctx, note);   // オートプレイのときは曲の音に合わせる（playFixedSound）
 
                             if(note.type == NoteType::Long){
                                 note.isHolding = true;
+                                note.holdJudge = 2;
                                 note.lastTickTime = ctx.musicTime;
                             }
 
@@ -312,15 +463,20 @@ inline void NoteJudge(GameContext& ctx, Tex& tex, Sq& sq){
                             ctx.laneJudge[i] = {tex.bad, sq.bad, ctx.musicTime};
                             recordTiming(ctx.laneJudge[i], ctx, note, 3, tPress);
                             note.isHit = true;
-                            markLongFailed(note, note.targetTime);
                             newEffect.judgeType = 3;
                             newEffect.lane = note.lane;
                             newEffect.widthLanes = note.widthLanes;
 
-                            ctx.isAP = false;   // BAD ではコンボが切れないので、フルコンボは続く
+                            ctx.isAP = false; loseSAP(ctx);   // BAD ではコンボが切れないので、フルコンボは続く
                             ctx.effects.push_back(newEffect);
                             // BAD のときは Cube を出さない
                             ctx.scoreTracker.registerJudge("BAD");
+                            // FAIR でもロングは途切れさせず、GOOD と同じようにそのままホールドを始める
+                            if(note.type == NoteType::Long){
+                                note.isHolding = true;
+                                note.holdJudge = 3;
+                                note.lastTickTime = ctx.musicTime;
+                            }
                             if(note.type == NoteType::Lane) toggleLaneActive(ctx, note);
                         }
 
@@ -335,7 +491,24 @@ inline void NoteJudge(GameContext& ctx, Tex& tex, Sq& sq){
                             consumedAt[l] = note.targetTime;
                         }
 
-                        break;
+                    }
+                };
+
+                if(target){
+                    const int32_t stackTime = target->targetTime;
+                    hitOne(*target, false);
+                    // 重なっているノーツも、同じ 1 回の押下で取る
+                    //   重なっている = 押したレーンを含んでいて、targetTime が同じ（まだ取っていないもの）
+                    //   判定（PERFECT / GOOD / FAIR）は、最初のノーツと同じずれで決まる。スコア・コンボはそれぞれに入る
+                    //   ドラッグ・ドラッグロングは、下の「ドラッグの自動判定」でもともと押しているだけで取れる
+                    if(target->isHit){
+                        for(auto& other : ctx.notes){
+                            if(&other == target || other.lane < 0 || other.isHit) continue;
+                            if(other.type == NoteType::Drag || other.isDragLong()) continue;
+                            if(other.targetTime != stackTime) continue;
+                            if(i < other.lane || i > other.lane + other.widthLanes - 1) continue;
+                            hitOne(other, true);
+                        }
                     }
                 }
             }
@@ -350,15 +523,15 @@ inline void NoteJudge(GameContext& ctx, Tex& tex, Sq& sq){
             int i = note.lane;
             int32_t timeDiff = ctx.musicTime - note.targetTime;
 
-            // ドラッグの判定（DRAG_WINDOW_MS = ±20ms）
-            //   ・判定ラインの ±20ms の間にキーを押していれば取れる（それより前から押しっぱなしでもよい）
+            // ドラッグの判定（DRAG_WINDOW_MS = ±90ms：FAIR の幅と同じ）
+            //   ・判定ラインの ±90ms の間にキーを押していれば取れる（それより前から押しっぱなしでもよい）
             //   ・判定ラインより前から押していた（押し始めが targetTime 以前）→ ちょうど targetTime に破裂する
-            //   ・判定ラインを過ぎてから +20ms 以内に押した → 押した瞬間の時刻に破裂する
+            //   ・判定ラインを過ぎてから +90ms 以内に押した → 押した瞬間の時刻に破裂する
             //   ・判定はいつも targetTime になってから行う（打鍵音が早く鳴らないように）。
-            //     ±20ms の間に一度押していれば（dragArmed）、判定ラインに来る前に離していても取れる
+            //     ±90ms の間に一度押していれば（dragArmed）、判定ラインに来る前に離していても取れる
             //   ・押し始めの時刻は、レーンごとの「今の長押しが始まった時刻」（LaneHoldTracker）を使う
             //     → フレームの間隔に関係なく、押した瞬間の時刻で決まる
-            constexpr int32_t DRAG_WINDOW_MS = 20;
+            constexpr int32_t DRAG_WINDOW_MS = 90;
             bool isAreaPresssed = false;
             int32_t pressStart = INT32_MAX;   // 押しているレーンのうち、一番早い押し始め
             for(int l = std::max(0, note.lane); l <= std::min(5, note.lane + note.widthLanes - 1); l++){
@@ -373,7 +546,7 @@ inline void NoteJudge(GameContext& ctx, Tex& tex, Sq& sq){
                 // 判定ラインを過ぎてから押したときは、押した瞬間を覚えておく（破裂の時刻）
                 if(pressStart > note.targetTime) note.hitTime = std::max(note.hitTime, pressStart);
             }
-            //   フレームとフレームの間に押して離した短い押下も、押した瞬間の記録（PreciseInput）が ±20ms の中なら取れる
+            //   フレームとフレームの間に押して離した短い押下も、押した瞬間の記録（PreciseInput）が ±90ms の中なら取れる
             if(ctx.pressTimes && ctx.preciseLanes){
                 for(int l = std::max(0, note.lane); l <= std::min(5, note.lane + note.widthLanes - 1); l++){
                     if(!ctx.preciseLanes[l] || ctx.pressTimes[l] == NO_PRESS_TIME) continue;
@@ -402,14 +575,17 @@ inline void NoteJudge(GameContext& ctx, Tex& tex, Sq& sq){
                     dragEffect.spawnTime = burstAt;   // 破裂はこの時刻から（表示の時刻がここを過ぎたら始まる）
                     dragEffect.widthLanes = note.widthLanes;
                     dragEffect.judgeType = 1;
+                    dragEffect.sPerfect = true;   // ドラッグは S-PERFECT
                     ctx.effects.push_back(dragEffect);
                     spawnNoteCubes(ctx, note);
 
-                    Mix_PlayChannel(-1, ctx.tap_sound, 0);
+                    // 音は曲の音に合わせる（オフセットがプラスなら、もう先に鳴らしている。マイナスなら予約）
+                    playFixedSound(ctx, note, false, ctx.tap_sound);
 
                     // ドラッグロング：始点を取れたら、ここからは普通のロングと同じホールド判定（下の 4.）に渡す
                     if(note.isDragLong()){
                         note.isHolding = true;
+                        note.holdJudge = 4;
                         note.lastTickTime = ctx.musicTime;
                     }
                 }
@@ -441,32 +617,38 @@ inline void NoteJudge(GameContext& ctx, Tex& tex, Sq& sq){
                 ctx.laneJudge[lane] = {sp ? tex.sPerfect : tex.perfect, sp ? sq.sPerfect : sq.perfect, ctx.musicTime};
                 recordTiming(ctx.laneJudge[lane], ctx, note, 1, tPress);
                 e.judgeType = 1;
+                e.sPerfect = sp;
                 ctx.scoreTracker.registerJudge(sp ? "S_PERFECT" : "PERFECT");
+                if(!sp) loseSAP(ctx);   // S-PERFECT ではない PERFECT：S-ALL PERFECT は終わり
                 note.isHolding = true;
+                note.holdJudge = sp ? 4 : 1;
                 note.lastTickTime = ctx.musicTime;
             }
             else if(bestDiff <= 80){
                 ctx.laneJudge[lane] = {tex.good, sq.good, ctx.musicTime};
                 recordTiming(ctx.laneJudge[lane], ctx, note, 2, tPress);
                 e.judgeType = 2;
-                ctx.isAP = false;
+                ctx.isAP = false; loseSAP(ctx);
                 ctx.scoreTracker.registerJudge("GOOD");
                 note.isHolding = true;
+                note.holdJudge = 2;
                 note.lastTickTime = ctx.musicTime;
             }
             else{
                 ctx.laneJudge[lane] = {tex.bad, sq.bad, ctx.musicTime};
                 recordTiming(ctx.laneJudge[lane], ctx, note, 3, tPress);
                 e.judgeType = 3;
-                markLongFailed(note, note.targetTime);
-                ctx.isAP = false;   // BAD ではコンボが切れないので、フルコンボは続く
+                ctx.isAP = false; loseSAP(ctx);   // BAD ではコンボが切れないので、フルコンボは続く
                 ctx.scoreTracker.registerJudge("BAD");
+                note.isHolding = true;            // FAIR でもロングは途切れさせず、そのままホールドを始める
+                note.holdJudge = 3;
+                note.lastTickTime = ctx.musicTime;
             }
             ctx.scorePop.startTime = ctx.musicTime;
             ctx.comboPop.startTime = ctx.musicTime;
             ctx.effects.push_back(e);
             if(e.judgeType != 3) spawnNoteCubes(ctx, note);   // BAD のときは Cube を出さない
-            playHitSound(ctx, note);
+            playHeadSound(ctx, note);
         }
 
         // --- 2.5 つながったロングの始点 ---
@@ -486,6 +668,7 @@ inline void NoteJudge(GameContext& ctx, Tex& tex, Sq& sq){
             note.isHit = true;
             note.hitTime = note.targetTime;
             note.isHolding = true;
+            note.holdJudge = 4;
             note.lastTickTime = ctx.musicTime;
             ctx.scoreTracker.registerJudge("S_PERFECT");
             ctx.scorePop.startTime = ctx.musicTime;
@@ -496,9 +679,10 @@ inline void NoteJudge(GameContext& ctx, Tex& tex, Sq& sq){
             e.widthLanes = note.widthLanes;
             e.spawnTime = ctx.musicTime;
             e.judgeType = 1;
+            e.sPerfect = true;            // つながったロングの始点は S-PERFECT
             ctx.effects.push_back(e);
             spawnNoteCubes(ctx, note);
-            Mix_PlayChannel(-1, ctx.tap_sound, 0);
+            playFixedSound(ctx, note, false, ctx.tap_sound);   // 曲の音に合わせる（つながったロングの始点）
         }
 
         // --- 3. MISS判定 (スルーしたノーツの処理) ---
@@ -514,7 +698,7 @@ inline void NoteJudge(GameContext& ctx, Tex& tex, Sq& sq){
                 markLongFailed(note, note.targetTime);
                 ctx.scoreTracker.registerJudge("MISS");
 
-                ctx.isAP = ctx.isFC = false;
+                ctx.isAP = ctx.isFC = false; loseSAP(ctx);
                 if(note.type == NoteType::Lane) toggleLaneActive(ctx, note);
             }
         }
@@ -578,7 +762,7 @@ inline void NoteJudge(GameContext& ctx, Tex& tex, Sq& sq){
                         ctx.scoreTracker.registerJudge("MISS");
                         markLongFailed(ln, ln.releasedAtMs);
 
-                        ctx.isAP = ctx.isFC = false;
+                        ctx.isAP = ctx.isFC = false; loseSAP(ctx);
                         continue;
                     }
                 }
@@ -587,12 +771,16 @@ inline void NoteJudge(GameContext& ctx, Tex& tex, Sq& sq){
             // 中継点：決まった時刻を過ぎたら、押し続けている限りコンボを 1 ずつ足す
             //   ・時刻は譜面を読んだときに決めてあるので、押し始めが遅くても、
             //     その時刻までに過ぎた中継点はこのフレームでまとめて足される → 合計の数は変わらない
-            //   ・表示は PERFECT を出すが、数えるのはコンボだけ（スコア・PERFECT の数は増えない）
+            //   ・表示は始点の判定の文字（S-PERFECT・PERFECT・GOOD・FAIR）を出すが、数えるのはコンボだけ（スコア・判定の数は増えない）
             while(ln.nextTick < ln.tickTimes.size() && ctx.musicTime >= ln.tickTimes[ln.nextTick]){
                 ln.nextTick++;
                 ctx.scoreTracker.registerTick();
                 ctx.comboPop.startTime = ctx.musicTime;
-                ctx.laneJudge[i] = {tex.sPerfect, sq.sPerfect, ctx.musicTime};   // hasTiming = false → FAST/LATE は出ない
+                // 文字は始点の判定と同じもの（holdJudge）。hasTiming = false → FAST/LATE は出ない
+                if(ln.holdJudge == 1)      ctx.laneJudge[i] = {tex.perfect, sq.perfect, ctx.musicTime};
+                else if(ln.holdJudge == 2) ctx.laneJudge[i] = {tex.good, sq.good, ctx.musicTime};
+                else if(ln.holdJudge == 3) ctx.laneJudge[i] = {tex.bad, sq.bad, ctx.musicTime};
+                else                       ctx.laneJudge[i] = {tex.sPerfect, sq.sPerfect, ctx.musicTime};
                 spawnTickParticles(ctx, ln);
             }
 
@@ -608,7 +796,7 @@ inline void NoteJudge(GameContext& ctx, Tex& tex, Sq& sq){
 
                 ctx.laneJudge[i] = {tex.sPerfect, sq.sPerfect, ctx.musicTime};
                 ctx.comboCount++;
-                Mix_PlayChannel(-1, ctx.tap_sound, 0);
+                playFixedSound(ctx, ln, true, ctx.tap_sound);   // 曲の音に合わせる（ロングの終点）
                 spawnNoteCubes(ctx, ln);   // 終点
             }
         }

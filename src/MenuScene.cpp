@@ -11,7 +11,7 @@
 //
 //  ■ メニュー（←→ で選ぶ・ENTER で決定。マウスは乗せると選び、クリックで決定）
 //    PLAY   ：選曲画面へ
-//    SHOP   ：Cube などの通貨で取引する（今はウィンドウだけ）
+//    SHOP   ：SHOP 画面へ（ShopScene.cpp）。戻ってきたら、メニューのウィンドウを Cube から作り出す
 //    STORY  ：Cube でストーリーを開放・閲覧する（今はウィンドウだけ）
 //    CREATE ：譜面作成画面へ（新しい譜面）
 //    SETTING：選曲画面と同じ設定ウィンドウ（Settingspanel.h）を開く
@@ -30,12 +30,15 @@
 // =====================================================================
 
 #include "GameCommon.h"
+#include "SphereBackdrop.h"   // 背景：球の中にいるような Cube 色の線
 #include "Play/PlaySceneManager.h"
 #include "Play/GlitchLayer.h"
 #include "CubeShowcase.h"
+#include "CubeWindow.h"          // Cube の総数のウィンドウ（真ん中の立方体をクリック。選曲画面と共通）
 #include "QuarryReveal.h"        // ウィンドウを Cube から作り出す出方（光の線 → 枠 → 上から生成）
 #include "Settingspanel.h"
 #include "HoloWindow.h"         // ウィンドウの見た目（Cube の色のホログラム・走査線・たまにグリッチ）
+#include "ShopData.h"           // SHOP 画面へ行くとき、戻る画面を知らせる（g_shopReturnScene）
 #include <string>
 #include <vector>
 #include <cmath>
@@ -63,6 +66,7 @@ constexpr int  CARD_TOP     = 70;     // ウィンドウの上の端から項目
 constexpr int  CARD_H       = 170;
 constexpr double CARD_JUT   = 16.0;   // 選んでいる項目を上へ出す量(px)
 constexpr double CARD_EASE  = 0.2;    // 出っ張りのなめらかさ（1 フレームで近づく割合）
+constexpr double MENU_CARD_SPREAD = 1.9;   // 球の中のカード：横の位置を何倍に広げて、まわりに並べるか
 
 enum class Item{ Play, Shop, Story, Create, Setting };
 struct MenuItem{
@@ -156,6 +160,8 @@ GameScene menuScene(SDL_Window* window, SDL_Renderer* renderer, PlayerSettings& 
 
     // 選曲画面から戻ってきたか（そのときは暗転・立方体のグリッチをせず、ウィンドウだけ下から上げる）
     const bool fromSelect = (g_sceneHandoff == SceneHandoff::SelectToMenu);
+    // 背景の球：タイトルから来たときは、台座と立方体が出きってから、Cube のレーザーで作る（選曲画面から戻ったときは、もうできている）
+    if(!fromSelect) sphereStartReveal(SHOWCASE_START_MS + SHOWCASE_GLITCH_MS);
     g_sceneHandoff = SceneHandoff::None;
 
     // 画面を出ていくときの動き：0 = まだ、1 = 選曲画面へ（ウィンドウが下がる）、2 = タイトルへ（立方体が消えて暗転）
@@ -181,6 +187,11 @@ GameScene menuScene(SDL_Window* window, SDL_Renderer* renderer, PlayerSettings& 
                 settings.open(playerSettings);
                 break;
             case Item::Shop:
+                g_shopReturnScene = GameScene::Menu;   // SHOP から ESC でメニューへ戻る
+                g_shopFocusFolder.clear();
+                nextScene = GameScene::Shop;
+                running = false;
+                break;
             case Item::Story:
                 popup = i;                        // 今はウィンドウだけ
                 popupStart = SDL_GetTicks();
@@ -188,9 +199,24 @@ GameScene menuScene(SDL_Window* window, SDL_Renderer* renderer, PlayerSettings& 
         }
     };
 
+    // 球の中のカード：カードの横の位置を MENU_CARD_SPREAD 倍に広げて、Cube のまわりに並べる（SphereBackdrop.h のパネル）
+    //   カードの四角は、上の出っ張り・下へ下がって消える動きも入るように、上下に広げて切り出す
+    SphereSnap cardFocus[ITEM_COUNT] = {};
+    auto setupPanels = [&](){
+        spherePanelsBegin();
+        for(int i = 0; i < ITEM_COUNT; i++){
+            const SDL_Rect r = cardRect(i, 0.0);
+            const SDL_Rect src = {r.x - 12, r.y - 40, r.w + 24, SCREEN_H - (r.y - 40)};
+            cardFocus[i] = spherePanelAdd(src, MENU_CARD_SPREAD);
+        }
+    };
+    setupPanels();
+    int lastCursor = cursor;
+
     while(running){
         const double el = static_cast<double>(SDL_GetTicks() - enterTick);
         const double exitEl = (exitMode != 0) ? static_cast<double>(SDL_GetTicks() - exitStart) : 0.0;
+        setupPanels();
         // メニューの操作を受け付けるか（出ていく途中は受け付けない）
         const bool menuReady = (exitMode == 0) && (fromSelect || el >= MENU_START_MS);
 
@@ -212,6 +238,9 @@ GameScene menuScene(SDL_Window* window, SDL_Renderer* renderer, PlayerSettings& 
                 running = false;
                 break;
             }
+            sphereHandleEvent(e);   // 背景の球をつかんでいる間の動き・離したとき（SphereBackdrop.h）
+            // マウスの位置を、球の上に貼ったカードの位置から、ふだんの配置の位置に直す（ウィンドウ・設定が開いている間はそのまま）
+            if(popup < 0 && !settings.isOpen()) sphereMapEvent(e);
 
             if(exitMode != 0) continue;   // 出ていく途中は、ウィンドウを閉じる以外の操作は受け付けない
 
@@ -263,23 +292,36 @@ GameScene menuScene(SDL_Window* window, SDL_Renderer* renderer, PlayerSettings& 
             }
             else if(e.type == SDL_MOUSEBUTTONDOWN && e.button.button == SDL_BUTTON_LEFT){
                 const int mx = e.button.x, my = e.button.y;
-                if(hitShowcaseCube(mx, my)){
+                // 真ん中の立方体は球の上に貼っていないので、本当の画面の位置で調べる（上にカードが重なっていなければ）
+                if(!sphereOverPanel(g_sphereRawX, g_sphereRawY) && hitShowcaseCube(g_sphereRawX, g_sphereRawY)){
                     countShowcaseClick();   // 選曲画面と同じ：速く回る・20 連打で十二面体
                     g_showcase.boost = std::min(SPIN_BOOST_MAX, g_showcase.boost + SPIN_BOOST_ADD);
+                    g_showcase.windowOpen = !g_showcase.windowOpen;   // Cube の総数のウィンドウを開く／閉じる（CubeWindow.h）
                 }
-                else if(menuReady){
-                    for(int i = 0; i < ITEM_COUNT; i++){
-                        const SDL_Rect r = cardRect(i, jut[i]);
-                        if(mx >= r.x && mx < r.x + r.w && my >= r.y && my < r.y + r.h){
-                            cursor = i;
-                            decide(i);
-                            break;
+                else{
+                    bool hitCard = false;
+                    if(menuReady){
+                        for(int i = 0; i < ITEM_COUNT; i++){
+                            const SDL_Rect r = cardRect(i, jut[i]);
+                            if(mx >= r.x && mx < r.x + r.w && my >= r.y && my < r.y + r.h){
+                                cursor = i;
+                                decide(i);
+                                hitCard = true;
+                                break;
+                            }
                         }
                     }
+                    if(!hitCard) sphereDragBegin(mx, my);   // 何も無い所：背景の球をつかんで見回す
                 }
             }
         }
         if(!running) break;
+
+        // キーでカードを選び直したら、そのカードを正面に向ける
+        if(cursor != lastCursor){
+            if(!g_sphereCam.dragging) sphereFocus(cardFocus[cursor].yaw, cardFocus[cursor].pitch);
+            lastCursor = cursor;
+        }
 
         // 選んでいる項目の出っ張り：なめらかに近づける
         for(int i = 0; i < ITEM_COUNT; i++){
@@ -294,6 +336,13 @@ GameScene menuScene(SDL_Window* window, SDL_Renderer* renderer, PlayerSettings& 
                                static_cast<Uint8>(BASE_COLOR.b * bgT), 255);
         SDL_RenderClear(renderer);
         SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+
+        // ===== 1.5 球の中にいるような線（SphereBackdrop.h）：台座と立方体が出きってから、Cube のレーザーで作られる =====
+        {
+            float ox, oy;
+            showcaseCubeCenter(ox, oy);   // レーザーは Cube の中心から
+            drawSphereBackdrop(renderer, static_cast<float>(bgT), ox, oy);
+        }
 
         // ===== 2. 台座と立方体：グリッチで出てくる（タイトルへ戻るときはグリッチで消える）=====
         if(fromSelect || el >= SHOWCASE_START_MS){
@@ -316,9 +365,8 @@ GameScene menuScene(SDL_Window* window, SDL_Renderer* renderer, PlayerSettings& 
         }
 
         // ===== 3. メニューのウィンドウ：Cube から作り出される・下がって消える・薄くなって消える =====
+        //   カードは 1 枚ずつ球のまわりに浮かせるので、まとめる大きな枠（MENU_WIN）とタブは描かない
         auto drawMenuWindow = [&](){
-            drawTab(renderer, labelFont, "MENU", MENU_WIN);
-            drawHoloWindow(renderer, MENU_WIN, 1.0, true, 3, 0x3E40u);
             for(int i = 0; i < ITEM_COUNT; i++){
                 const bool sel = (i == cursor);
                 const SDL_Rect r = cardRect(i, jut[i]);
@@ -327,9 +375,9 @@ GameScene menuScene(SDL_Window* window, SDL_Renderer* renderer, PlayerSettings& 
                          sel ? SDL_Color{0, 255, 255, 255} : SDL_Color{235, 235, 245, 255}, r.x + r.w / 2, r.y + r.h / 2 - 22);
                 drawText(renderer, labelFont, ITEMS[i].sub, SDL_Color{160, 170, 190, 255}, r.x + r.w / 2, r.y + r.h / 2 + 38);
             }
-            drawText(renderer, labelFont, "[←→]:選ぶ   [ENTER]:決定   [ESC]:タイトルへ", SDL_Color{150, 150, 170, 255},
-                     MENU_WIN.x + MENU_WIN.w / 2, MENU_WIN.y + MENU_WIN.h - 24);
         };
+        // カードを描く間は、パネルの絵に描く（描き終わったら、球の上の場所へ貼る）
+        SDL_Texture* panelPrev = spherePanelsBeginDraw(renderer);
 
         // ウィンドウを、ずらし（dy）・大きさ（scale：ウィンドウの真ん中が中心）・濃さ（a）を付けて描く
         auto drawMenuWindowAt = [&](float dy, float scale, Uint8 a){
@@ -379,6 +427,13 @@ GameScene menuScene(SDL_Window* window, SDL_Renderer* renderer, PlayerSettings& 
             }
         }
 
+        spherePanelsFinish(renderer, panelPrev);   // カードを球の上の場所へ貼る
+        // 操作説明は画面に固定（球と一緒には動かない）
+        if(menuReady){
+            drawText(renderer, labelFont, "[←→]:選ぶ   [ENTER]:決定   [ESC]:タイトルへ   [ドラッグ]:見回す", SDL_Color{150, 150, 170, 255},
+                     SCREEN_W / 2, SCREEN_H - 28);
+        }
+
         // ===== 4. SHOP・STORY のウィンドウ（今はウィンドウだけ）=====
         if(popup >= 0){
             SDL_SetRenderDrawColor(renderer, 0, 0, 0, 140);
@@ -417,6 +472,14 @@ GameScene menuScene(SDL_Window* window, SDL_Renderer* renderer, PlayerSettings& 
         settings.update();
         settings.draw(renderer, font, labelFont, playerSettings);
 
+        // ===== 5.5 Cube の総数のウィンドウ（立方体の右斜め上）：一番手前。出ていく途中は閉じる =====
+        if(exitMode != 0) g_showcase.windowOpen = false;
+        {
+            float cubeX, cubeY;
+            showcaseCubeCenter(cubeX, cubeY);
+            draw_CubeWindow(renderer, font, labelFont, cubeX, cubeY);
+        }
+
         // ===== 6. タイトルへ戻るとき：立方体が消えた後、画面全体を暗くする =====
         if(exitMode == 2 && exitEl > CUBE_OUT_MS){
             const double t = std::clamp((exitEl - CUBE_OUT_MS) / TITLE_FADE_MS, 0.0, 1.0);
@@ -435,6 +498,9 @@ GameScene menuScene(SDL_Window* window, SDL_Renderer* renderer, PlayerSettings& 
     if(showcaseLayer) SDL_DestroyTexture(showcaseLayer);
     if(menuLayer)     SDL_DestroyTexture(menuLayer);
     if(popupLayer)    SDL_DestroyTexture(popupLayer);
+    destroyCubeWindow();
+    g_showcase.windowOpen = false;   // 次の画面では閉じた状態から
+    spherePanelsEnd();               // 球の中のカードを片付ける（次の画面が自分のウィンドウを置く）
     if(titleFont) TTF_CloseFont(titleFont);
     if(font)      TTF_CloseFont(font);
     if(labelFont) TTF_CloseFont(labelFont);

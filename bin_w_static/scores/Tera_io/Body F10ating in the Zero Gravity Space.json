@@ -1,0 +1,56 @@
+{
+  "bgm": "01 Body F10ating in the Zero Gravity Space.mp3",
+  "composer": "Camellia",
+  "difficulties": [
+    {
+      "bpm": 170.0,
+      "bpmEvents": [],
+      "chartCreator": "TKYK.env",
+      "level": "0",
+      "name": "EASY",
+      "notes": [],
+      "sigDen": 4,
+      "sigNum": 4,
+      "speedEvents": []
+    },
+    {
+      "bpm": 170.0,
+      "bpmEvents": [],
+      "chartCreator": "TKYK.env",
+      "level": "0",
+      "name": "HARD",
+      "notes": [],
+      "sigDen": 4,
+      "sigNum": 4,
+      "speedEvents": []
+    },
+    {
+      "bpm": 170.0,
+      "bpmEvents": [],
+      "chartCreator": "TKYK.env",
+      "level": "13",
+      "name": "MASTER(4LINE)",
+      "notes": [],
+      "sigDen": 4,
+      "sigNum": 4,
+      "speedEvents": []
+    },
+    {
+      "bpm": 170.0,
+      "bpmEvents": [],
+      "chartCreator": "TKYK.env",
+      "level": "0",
+      "name": "MASTER(6LINE)",
+      "notes": [],
+      "sigDen": 4,
+      "sigNum": 4,
+      "speedEvents": []
+    }
+  ],
+  "genres": [
+    "Inst."
+  ],
+  "offset": 0.0,
+  "previewStart": 40941.0,
+  "price": 8800
+}
